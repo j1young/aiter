@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""MegaMoEInternode kernels that run on one GPU: rail-record quant (A8) and GEMM1 (A8W4).
+"""MegaMoEInternode kernels that run on one GPU: rail-record quant (A8), GEMM1 and
+GEMM2 (A8W4).
 
-``op_tests/multigpu_tests/test_megamoe_internode.py`` needs two nodes; these two
+``op_tests/multigpu_tests/test_megamoe_internode.py`` needs two nodes; these
 kernels do not communicate, so each is launched alone.
 
 * Record quant: one launch quantizes BF16 x to 1x32 MXFP8 and packs it with the
   routing into ``[q H | scale H/32 | topk_ids | weights | pad]`` records.
 * GEMM1: gate/up GEMM of MXFP8 rows against MXFP4 expert weights, SiLU, and the
   MXFP8 requant of h1, in the buffer layouts stage 1 gives the fused kernel.
+* GEMM2: down GEMM of MXFP8 h1 against MXFP4 expert weights, as the 8-wave
+  n_block-pair CTAs of stage 2 run it; the f32 accumulators are written out in
+  place of stage 2's weighting, cast and push.
 
 The FP8 format follows the card: OCP E4M3 (max 448) on gfx950, E4M3FNUZ (max
 240, no negative zero) on gfx942, which has neither the scaled FP8 converts nor
-the scaled MFMA (GEMM1 runs fp8 MFMA 16x16x32 per MX block there). The torch
-references reproduce each rule on the float bits. The record is compared byte
-for byte; h1 is compared in units of its block scale, within one FP8 step.
+the scaled MFMA (both GEMMs run fp8 MFMA 16x16x32 per MX block there). The
+torch references reproduce each rule on the float bits. The record is compared
+byte for byte; h1 is compared in units of its block scale, within one FP8 step;
+the GEMM2 accumulators are compared with the fp64 product.
 """
 
 import argparse
@@ -31,7 +36,7 @@ import aiter
 from aiter import dtypes
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.test_common import benchmark, checkAllclose, run_perftest
-from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent
+from aiter.utility.fp4_utils import e8m0_shuffle, gfx942_mxfp8_block_exponent
 
 torch.set_default_device("cuda")
 
@@ -41,7 +46,7 @@ _INV_448_BITS = 0x3B124925  # mega_moe.quant._FP8_E4M3_INV_MAX_POS_BITS
 
 def _import_all(name):
     pkg = importlib.import_module(name)
-    for sub in ("quant", "gemm", "mega_moe_internode"):
+    for sub in ("quant", "gemm", "gemm2_pipe", "mega_moe_internode"):
         importlib.import_module(f"{name}.{sub}")
     return pkg
 
@@ -82,6 +87,7 @@ def _load_package():
 _pkg = _load_package()
 _quant = importlib.import_module(_pkg.__name__ + ".quant")
 _gemm = importlib.import_module(_pkg.__name__ + ".gemm")
+_gemm2 = importlib.import_module(_pkg.__name__ + ".gemm2_pipe")
 
 _FP4_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -311,6 +317,81 @@ def test_gemm1(tokens, m_blocks, hidden, inter, experts=8):
     }
 
 
+@benchmark()
+def test_gemm2(m_blocks, inter, hidden, experts=8, block_n=128):
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+
+    gfx = get_gfx_runtime()
+    launch = _gemm2.get_gemm2_alone(inter, hidden, experts, block_n=block_n)
+    rows = m_blocks * 32
+    blocks = inter // 32
+
+    # h1 as GEMM1 leaves it: FP8 rows in K order, scales in the e8m0_shuffle layout.
+    h1 = (torch.randn(rows, inter) * 2.0).to(dtypes.bf16)
+    h1[0, :32] = 0  # an all-zero block
+    aq, ascale, h1_deq = run_torch(h1, gfx)
+    ascale_dev = e8m0_shuffle(ascale).contiguous()
+    w2 = torch.randint(0, 256, (experts, hidden, inter // 2), dtype=torch.uint8)
+    w2_scale = torch.randint(117, 123, (experts, hidden, blocks), dtype=torch.uint8)
+    # GEMM2 only reads w2; w1 is a placeholder for the operator's own layout call.
+    w1 = torch.zeros(experts, 32, 128, dtype=torch.uint8)
+    w1_scale = torch.zeros(experts, 32, 8, dtype=torch.uint8)
+    _, _, w2_dev, w2_scale_dev = _pkg.MegaMoEInternode.prepare_weights(
+        w1, w1_scale, w2, w2_scale
+    )
+    tile_expert = torch.randint(0, experts, (m_blocks,), dtype=torch.int32)
+    # NaN: the kernel must write every accumulator.
+    out = torch.full((rows, hidden), float("nan"), dtype=torch.float32)
+
+    args = (
+        aq.contiguous().data_ptr(),
+        ascale_dev.data_ptr(),
+        w2_dev.contiguous().data_ptr(),
+        w2_scale_dev.contiguous().data_ptr(),
+        tile_expert.data_ptr(),
+        out.data_ptr(),
+        m_blocks,
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    compiled = flyc.compile(launch, *args)
+
+    def run():
+        compiled(*args)
+        return out
+
+    ref = torch.empty(rows, hidden, dtype=torch.float64)
+    for block in range(m_blocks):
+        e = int(tile_expert[block])
+        ref[block * 32 : (block + 1) * 32] = (
+            h1_deq.double()[block * 32 : (block + 1) * 32]
+            @ fp4_dequant(w2[e], w2_scale[e]).T
+        )
+
+    _, us = run_perftest(run)
+
+    # f32 accumulation over K against fp64: far inside 1e-4 of the output spread,
+    # while a misplaced weight, scale or row moves values by the spread itself.
+    err = checkAllclose(
+        ref.float(),
+        out,
+        rtol=1e-4,
+        atol=1e-4 * float(ref.std()),
+        msg=f"gemm2 a8w4 [{rows}, {hidden}] x [{inter}]",
+    )
+    assert err == 0, f"{err:.2%} of the GEMM2 accumulators differ"
+
+    flops = 2 * rows * inter * hidden
+    nbytes = rows * inter + m_blocks * hidden * inter // 2 + rows * hidden * 4
+    return {
+        "gfx": gfx,
+        "flydsl us": us,
+        "flydsl TFLOPS": flops / us / 1e6,
+        "flydsl TB/s": nbytes / us / 1e6,
+        "flydsl err": err,
+    }
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
@@ -348,9 +429,17 @@ def main():
         help="(tokens, m_blocks, model_dim, inter_dim) for GEMM1; an m-block is 32 rows",
     )
     parser.add_argument(
+        "-g2",
+        "--gemm2",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=[(2, 3072, 3584), (64, 3072, 3584), (16, 2304, 5120)],
+        help="(m_blocks, inter_dim, model_dim) for GEMM2; an m-block is 32 rows",
+    )
+    parser.add_argument(
         "-t",
         "--test",
-        choices=["all", "quant", "gemm1"],
+        choices=["all", "quant", "gemm1", "gemm2"],
         default="all",
         help="which kernel to run",
     )
@@ -370,6 +459,12 @@ def main():
         df = [test_gemm1(*shape) for shape in args.gemm1]
         aiter.logger.info(
             "MegaMoEInternode GEMM1 summary (markdown):\n%s",
+            pd.DataFrame(df).to_markdown(index=False),
+        )
+    if args.test in ("all", "gemm2"):
+        df = [test_gemm2(*shape) for shape in args.gemm2]
+        aiter.logger.info(
+            "MegaMoEInternode GEMM2 summary (markdown):\n%s",
             pd.DataFrame(df).to_markdown(index=False),
         )
 
