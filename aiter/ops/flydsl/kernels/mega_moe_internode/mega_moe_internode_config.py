@@ -232,6 +232,15 @@ def default_tile_group(token: int, expert: int, split_local: int = 1) -> int:
     return 1 if rows <= _G1_MAX_ROWS else 4
 
 
+def max_tile_group(gfx: str | None) -> int:
+    """Largest Stage1 tile group the card's GEMM1 runs.
+
+    CDNA3 (gfx942) has no scaled MFMA: its GEMM1 is the fp8-MFMA K loop on a
+    32-row M tile (64 KiB of LDS), so the built-in rule is held at G=1 there.
+    """
+    return 1 if str(gfx or "") == "gfx942" else max(TILE_GROUPS)
+
+
 def default_fanout_ctas_per_dest(split_local: int) -> int:
     """Safe default shared by table validation and shape-rule fallback."""
     return _FANOUT_CTAS_PER_DEST[int(bool(split_local))]
@@ -262,6 +271,7 @@ def select_stage1_tile(
     """
     split = default_split_local(token, topk)
     tuned = None
+    gfx = None
     try:
         gfx, cu_num = _chip()
         tuned = lookup_tune(
@@ -296,7 +306,9 @@ def select_stage1_tile(
     else:
         out = {
             "split_local": split,
-            "tile_group": default_tile_group(token, expert, split),
+            "tile_group": min(
+                default_tile_group(token, expert, split), max_tile_group(gfx)
+            ),
             "fanout_ctas_per_dest": default_fanout_ctas_per_dest(split),
         }
         source = "default"

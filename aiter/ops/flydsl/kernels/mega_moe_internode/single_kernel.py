@@ -25,6 +25,7 @@ from flydsl.expr.typing import Vector as Vec
 from .. import communication_ops_utils as comm
 from . import communication as comm2
 from .buffer_addressing import region_local_address
+from .common import target_lds_limit_bytes
 from .stage2 import SK_POLL  # ready-word poll back-off (s_sleep units)
 from .stage2_pipeline import compile_stage2_pipeline
 
@@ -57,8 +58,11 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
     region_indices = {(stage, name): index for stage, name, index in buffer_regions}
     remote_first = pipeline.remote_first
     lds_bytes = max(int(stage1_launch.lds_bytes), int(k1.lds_bytes))
-    if lds_bytes > 160 * 1024:
-        raise ValueError(f"single kernel LDS {lds_bytes} exceeds 160 KiB")
+    if lds_bytes > target_lds_limit_bytes():
+        raise ValueError(
+            f"single kernel LDS {lds_bytes} exceeds "
+            f"{target_lds_limit_bytes() // 1024} KiB"
+        )
     kernel_name = (
         "megamoe_one_"
         + stage1_launch.kernel_name[len("megamoe_") :]

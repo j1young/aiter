@@ -63,11 +63,13 @@ from .common import (
     fnuz_inv_scale,
     fnuz_pack4,
     target_has_scaled_cvt,
+    target_has_scaled_mfma,
+    target_lds_limit_bytes,
 )
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .gemm import gemm2_compute_v2, issue_a_load_lds_dt, kStages
-from .gemm2_pipe import gemm2_compute_pipe
+from .gemm2_pipe import gemm2_compute_pipe, gemm2_compute_pipe_fp8_mfma
 from .layout import MAX_FUSED_MODEL_DIM
 from .mega_moe_internode_config import GEMM2_BNS
 
@@ -367,8 +369,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     if len(epoch_planes) != 6:
         raise ValueError("epoch_planes must hold six plane sizes")
     arch = str(get_rocm_arch() or "")
-    if not arch.startswith("gfx95"):
-        raise RuntimeError(f"MegaMoE stage2 requires CDNA4 (gfx95x), got {arch or 'unknown'}")
+    if not arch.startswith(("gfx95", "gfx942")):
+        raise RuntimeError(f"MegaMoE stage2 requires gfx942 or CDNA4 (gfx95x), got {arch or 'unknown'}")
+    # CDNA3 (gfx942) has no scaled MFMA: GEMM2 is gemm2_compute_pipe_fp8_mfma,
+    # which takes FP8 activations; the BM128 core (gemm2_compute_v2) is CDNA4 only.
+    G2_FP8_MFMA = not target_has_scaled_mfma()
+    if G2_FP8_MFMA and (a_dtype != "fp8" or not G2_PIPE):
+        raise NotImplementedError(
+            f"MegaMoE stage2 on {arch}: FP8 activations (a8w4) and gemm2_bm < 128 only")
     if max_tok <= 0 or max_tok & (max_tok - 1):
         raise ValueError("max_tok must be a power of two")
     if model_dim % BN:
@@ -516,8 +524,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     while _st >= 1:
         SEARCH_STEPS.append(_st)
         _st //= 2
-    if lds_bytes > 160 * 1024:
-        raise ValueError(f"Stage2 LDS use {lds_bytes} exceeds 160 KiB")
+    if lds_bytes > target_lds_limit_bytes():
+        raise ValueError(
+            f"Stage2 LDS use {lds_bytes} exceeds {target_lds_limit_bytes() // 1024} KiB "
+            f"(gemm2_bm {GBM}, gemm2_bn {BN})")
     # One 8-wave CTA per CU (resident_ctas counts K1_CTAS_PER_CU slots per CU).
     res_eff = int(resident_ctas) // K1_CTAS_PER_CU
     cu_num = min(int(cu_num), max(1, res_eff // NB_CLAIM))
@@ -558,6 +568,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + (f"_sd{SD_CT}r{SD_ROWS}p{SD_PUT_B >> 10}" if sdma else "")
         + ("_trpub" if TRK else "")
         + (f"_g2p{G2_BSTAGES}a{aStages}" if G2_PIPE else "")
+        + ("_k32" if G2_FP8_MFMA else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -742,7 +753,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
             # fmt: off
             if const_expr(G2_PIPE):
-                accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_pipe(lds_base_i32, arg_ascale,
+                g2_core = gemm2_compute_pipe_fp8_mfma if G2_FP8_MFMA else gemm2_compute_pipe
+                accm_vecs, _m_row, n_block_idx, _n_out_rt = g2_core(lds_base_i32, arg_ascale,
                     arg_bq, arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter,
                     i32_hidden, BM=GBM, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages,
                     explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES)

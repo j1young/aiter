@@ -53,6 +53,11 @@ def target_has_scaled_mfma() -> bool:
     return target_has_scaled_cvt()
 
 
+def target_lds_limit_bytes() -> int:
+    """LDS bytes one CTA may allocate: 160 KiB on CDNA4, 64 KiB on CDNA3."""
+    return (160 if target_has_scaled_mfma() else 64) * 1024
+
+
 def fnuz_e8m0_from_amax(amax_f32):
     """E4M3FNUZ 1x32 block scale of a non-negative f32 block maximum.
 

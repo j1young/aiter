@@ -49,6 +49,7 @@ from .buffer_addressing import (
     region_lsa_address,
     region_window_address,
 )
+from .common import target_has_scaled_mfma, target_lds_limit_bytes
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .communication import rail as _default_rail
@@ -357,6 +358,18 @@ def _compile_stage1(
     assert lds_bytes % 16 == 0
     NC_MBOX_DW = lds_bytes // 4  # Ready-queue job broadcast after all GEMM1 LDS.
     lds_alloc_bytes = lds_bytes + 16
+    # CDNA3 (gfx942): GEMM1 is the fp8-MFMA K loop, FP8 activations and a
+    # 32-row M tile only (see _gemm1_body_m16), in 64 KiB of LDS.
+    if not target_has_scaled_mfma() and (A_DTYPE != "fp8" or GBM != 32):
+        raise NotImplementedError(
+            "MegaMoE stage1 without the scaled MFMA (gfx942): FP8 activations "
+            f"(a8w4) and tile_group 1 only, got {A_DTYPE} and tile_group {GBM // 32}"
+        )
+    if lds_alloc_bytes > target_lds_limit_bytes():
+        raise ValueError(
+            f"Stage1 LDS use {lds_alloc_bytes} exceeds "
+            f"{target_lds_limit_bytes() // 1024} KiB (GEMM1 M tile {GBM})"
+        )
     # h1_output_q at mtpr > 4096 passes the i32 byte range: GMM1 then puts each
     # m-block's row offset into the 64-bit base (sizes <= 4096 keep the old ISA).
     H1_ROW_BASE = layout.region("h1_output_q").nbytes // layout.parity_depth >= 1 << 31

@@ -34,7 +34,7 @@ from flydsl.utils import env
 from typing_extensions import Self
 
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
-from aiter.utility.fp4_utils import e8m0_shuffle
+from aiter.utility.fp4_utils import e8m0_shuffle, gfx942_mxfp8_block_exponent
 
 from ..mega_moe.quant import BLOCK as _QUANT_BLOCK
 from ..mega_moe.quant import per_1x32_mx_quant
@@ -317,8 +317,14 @@ class MegaMoEInternode:
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = str(get_gfx_runtime() or "")
-        if not arch.startswith("gfx95"):
-            raise RuntimeError(f"MegaMoEInternode requires CDNA4 (gfx95x), got {arch or 'unknown'}")
+        if not arch.startswith(("gfx95", "gfx942")):
+            raise RuntimeError(f"MegaMoEInternode requires gfx942 or CDNA4 (gfx95x), got {arch or 'unknown'}")
+        # CDNA3 (gfx942) has neither the scaled MFMA nor the scaled FP converts:
+        # both GEMMs run fp8 MFMA 16x16x32 per MX block on FP8 (E4M3FNUZ)
+        # activations, so only a8w4 exists there.
+        self._fnuz = arch == "gfx942"
+        if self._fnuz and str(quant).lower() != "a8w4":
+            raise NotImplementedError("MegaMoEInternode on gfx942 supports quant=a8w4 only")
         # Above TPR 1024 the rail regions go into bounded (<= 1 GiB) MRs and
         # node-local payload into its own window; one window is faster below.
         buffer_layout = "separate" if int(max_tok_per_rank) > 1024 else "legacy"
@@ -353,6 +359,9 @@ class MegaMoEInternode:
         self.situ_linear_beta = float(situ_linear_beta)
         self.quant = str(quant).lower()
         self._activation_dtype = "fp8" if self.quant == "a8w4" else "fp4"
+        # FP8 payload dtype of quantize() / forward_prequant(): the card's own
+        # format, OCP E4M3 on CDNA4 and E4M3FNUZ on gfx942.
+        self._fp8_dtype = torch.float8_e4m3fnuz if self._fnuz else torch.float8_e4m3fn
         self.comm_quant = str(comm_quant)
         self.max_recv_routes_per_rank = (
             None if max_recv_routes_per_rank is None else int(max_recv_routes_per_rank)
@@ -1005,10 +1014,24 @@ class MegaMoEInternode:
         if x_bf16.device != self.device:
             raise ValueError(f"x_bf16 is on {x_bf16.device}, expected {self.device}")
         if tokens == 0:
-            payload_dtype = torch.float8_e4m3fn if self.quant == "a8w4" else _FP4_DTYPES[-1]
+            payload_dtype = self._fp8_dtype if self.quant == "a8w4" else _FP4_DTYPES[-1]
             return (
                 torch.empty((0, self.layout.stage1.wire.payload_bytes), dtype=payload_dtype, device=self.device),
                 torch.empty((0, self.model_dim // 32), dtype=torch.uint8, device=self.device),
+            )
+        if self._fnuz:
+            # Same rule as the record quant kernel on gfx942 (quant.py): the
+            # block exponent of gfx942_mxfp8_block_exponent, E4M3FNUZ codes.
+            blocks = x_bf16.float().view(tokens, self.model_dim // 32, 32)
+            e8m0 = gfx942_mxfp8_block_exponent(blocks.abs().amax(-1, keepdim=True)) + 127
+            codes = (blocks * torch.exp2(127.0 - e8m0.float())).to(self._fp8_dtype)
+            # E4M3FNUZ has no negative zero: 0x80 is NaN, so a value that
+            # rounds to -0 is stored as +0, as the kernel does.
+            raw = codes.view(torch.uint8)
+            raw.masked_fill_(raw == 0x80, 0)
+            return (
+                codes.view(tokens, self.model_dim),
+                e8m0.to(torch.uint8).view(tokens, self.model_dim // 32),
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._activation_dtype)
 
@@ -1042,7 +1065,7 @@ class MegaMoEInternode:
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
                          mask_invalid_slots=None):
         """Same as :meth:`forward` for input already quantized by :meth:`quantize`."""
-        payload_dtype = (torch.float8_e4m3fn,) if self.quant == "a8w4" else _FP4_DTYPES
+        payload_dtype = (self._fp8_dtype,) if self.quant == "a8w4" else _FP4_DTYPES
         payload_cols = self.layout.stage1.wire.payload_bytes
         if x_q.dtype not in payload_dtype or not x_q.is_contiguous():
             raise ValueError(f"x_q must be contiguous {self._activation_dtype} payload, got {x_q.dtype}")
