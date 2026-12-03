@@ -22,6 +22,7 @@ from ..mega_moe.quant import (
     GROUP,
 )
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
+from .common import fnuz_e8m0_from_amax, fnuz_pack4, target_has_scaled_cvt
 
 
 def rail_record_layout(hidden: int, topk: int, activation_dtype: str = "fp4"):
@@ -59,10 +60,13 @@ def build_rail_record_quant(
         if activation_dtype == "fp8"
         else _FP4_INV_MAX_POS_BITS
     )
+    # gfx942: E4M3FNUZ records (see common.py). FP4 records need CDNA4.
+    fnuz = activation_dtype == "fp8" and not target_has_scaled_cvt()
 
     @flyc.kernel(
         name=(
             f"per_1x32_mx_quant_{activation_dtype}_n{hidden}_railrec_k{topk}_r{rec}"
+            + ("_fnuz" if fnuz else "")
             + (f"_pad{pad_tokens}" if pad_tokens else "")
         )
     )
@@ -101,15 +105,18 @@ def build_rail_record_quant(
                     )
                     for elem in range_constexpr(8):
                         act.append(values[elem])
-                working = (
-                    local_max * fx.Int32(inv_max_bits).bitcast(fx.Float32)
-                ).bitcast(fx.Int32)
-                mantissa = working & fx.Int32(0x7FFFFF)
-                biased_exp = (working >> fx.Int32(23)) & fx.Int32(0xFF)
-                e8m0 = (mantissa != fx.Int32(0)).select(
-                    biased_exp + fx.Int32(1), biased_exp
-                )
-                e8m0 = (e8m0 > fx.Int32(255)).select(fx.Int32(255), e8m0)
+                if const_expr(fnuz):
+                    e8m0, quant_scale = fnuz_e8m0_from_amax(local_max)
+                else:
+                    working = (
+                        local_max * fx.Int32(inv_max_bits).bitcast(fx.Float32)
+                    ).bitcast(fx.Int32)
+                    mantissa = working & fx.Int32(0x7FFFFF)
+                    biased_exp = (working >> fx.Int32(23)) & fx.Int32(0xFF)
+                    e8m0 = (mantissa != fx.Int32(0)).select(
+                        biased_exp + fx.Int32(1), biased_exp
+                    )
+                    e8m0 = (e8m0 > fx.Int32(255)).select(fx.Int32(255), e8m0)
                 rec_base = token * fx.Int32(rec)
                 out_scale[rec_base + fx.Int32(off_s) + gi] = e8m0.to(fx.Uint8)
                 if const_expr(activation_dtype == "fp4"):
@@ -136,24 +143,28 @@ def build_rail_record_quant(
                         unit_elems=4,
                     )
                 else:
-                    # Match the shared BF16 -> MXFP8 converter, including reciprocal scale.
-                    quant_scale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(
-                        fx.Float32
-                    )
-                    scaled = [v * quant_scale for v in act]
                     out_vec = (rec_base + fx.Int32(off_q)) // fx.Int32(
                         16
                     ) + gi * fx.Int32(2)
+                    if const_expr(not fnuz):
+                        # Match the shared BF16 -> MXFP8 converter, including reciprocal scale.
+                        quant_scale = ((fx.Int32(254) - e8m0) << fx.Int32(23)).bitcast(
+                            fx.Float32
+                        )
+                        scaled = [v * quant_scale for v in act]
                     for half in range_constexpr(2):
                         words = []
                         for word in range_constexpr(4):
                             idx = (half * 4 + word) * 4
-                            packed = rocdl.cvt_pk_fp8_f32(
-                                T.i32, scaled[idx], scaled[idx + 1], fx.Int32(0), 0
-                            )
-                            packed = rocdl.cvt_pk_fp8_f32(
-                                T.i32, scaled[idx + 2], scaled[idx + 3], packed, 1
-                            )
+                            if const_expr(fnuz):
+                                packed = fnuz_pack4(act[idx : idx + 4], quant_scale)
+                            else:
+                                packed = rocdl.cvt_pk_fp8_f32(
+                                    T.i32, scaled[idx], scaled[idx + 1], fx.Int32(0), 0
+                                )
+                                packed = rocdl.cvt_pk_fp8_f32(
+                                    T.i32, scaled[idx + 2], scaled[idx + 3], packed, 1
+                                )
                             words.append(packed)
                         buf_copy_store(
                             out_q,

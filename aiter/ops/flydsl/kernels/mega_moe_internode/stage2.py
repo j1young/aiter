@@ -58,6 +58,12 @@ from .buffer_addressing import (
     region_lsa_address,
     region_window_address,
 )
+from .common import (
+    fnuz_e8m0_from_amax,
+    fnuz_inv_scale,
+    fnuz_pack4,
+    target_has_scaled_cvt,
+)
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .gemm import gemm2_compute_v2, issue_a_load_lds_dt, kStages
@@ -1493,16 +1499,50 @@ def _max_rt(a, b):
 def _fp8_scale_for_leader(is_leader, local_max):
     e8m0 = fx.Int32(0)
     if is_leader:
-        max_bits = local_max.bitcast(fx.Int32)
-        working_bits = (local_max * fx.Int32(0x3B124925).bitcast(fx.Float32)).bitcast(
-            fx.Int32
-        )
-        mantissa = working_bits & fx.Int32(0x7FFFFF)
-        biased_exp = (working_bits >> fx.Int32(23)) & fx.Int32(0xFF)
-        e8m0 = (mantissa != fx.Int32(0)).select(biased_exp + fx.Int32(1), biased_exp)
-        e8m0 = (e8m0 > fx.Int32(0xFF)).select(fx.Int32(0xFF), e8m0)
-        e8m0 = (max_bits == fx.Int32(0)).select(fx.Int32(0), e8m0)
+        e8m0 = _fp8_block_e8m0(local_max)
     return e8m0
+
+
+def _fp8_block_e8m0(local_max):
+    """E8M0 byte of one 1x32 FP8 block from its maximum magnitude.
+
+    CDNA4: OCP E4M3 (max 448). gfx942: E4M3FNUZ (max 240), see common.py.
+    """
+    if const_expr(not target_has_scaled_cvt()):
+        return fnuz_e8m0_from_amax(local_max)[0]
+    max_bits = local_max.bitcast(fx.Int32)
+    working_bits = (local_max * fx.Int32(0x3B124925).bitcast(fx.Float32)).bitcast(
+        fx.Int32
+    )
+    mantissa = working_bits & fx.Int32(0x7FFFFF)
+    biased_exp = (working_bits >> fx.Int32(23)) & fx.Int32(0xFF)
+    e8m0 = (mantissa != fx.Int32(0)).select(biased_exp + fx.Int32(1), biased_exp)
+    e8m0 = (e8m0 > fx.Int32(0xFF)).select(fx.Int32(0xFF), e8m0)
+    e8m0 = (max_bits == fx.Int32(0)).select(fx.Int32(0), e8m0)
+    return e8m0
+
+
+def _fp8_pack_words(vals, e8m0):
+    """``len(vals) / 4`` i32 words of FP8 bytes for one block scale ``e8m0``."""
+    if const_expr(not target_has_scaled_cvt()):
+        inv = fnuz_inv_scale(e8m0)
+        return [
+            fnuz_pack4(vals[word * 4 : word * 4 + 4], inv)
+            for word in range_constexpr(len(vals) // 4)
+        ]
+    block_scale = (e8m0 << fx.Int32(23)).bitcast(Float32)
+    pk_ty = T.vec(2, T.i16)
+    words = []
+    for word in range_constexpr(len(vals) // 4):
+        packed_word = fx.Vector.filled(2, 0, fx.Int16).ir_value()
+        for pair in range_constexpr(2):
+            v = word * 4 + pair * 2
+            packed_word = rocdl.cvt_scalef32_pk_fp8_f32(
+                pk_ty, packed_word,
+                vals[v].ir_value(), vals[v + 1].ir_value(),
+                block_scale.ir_value(), pair)
+        words.append(fx.Vector(packed_word).bitcast(fx.Int32)[0])
+    return words
 
 
 def _fp8_encode8(vals, lane, *, VEC):
@@ -1528,19 +1568,7 @@ def _fp8_encode8(vals, lane, *, VEC):
     leader_e8m0 = _fp8_scale_for_leader(is_leader, local_max)
     e8m0 = fx.Int32(
         rocdl.ds_bpermute(T.i32, leader_lane * fx.Int32(4), leader_e8m0))
-    block_scale = (e8m0 << fx.Int32(23)).bitcast(Float32)
-    pk_ty = T.vec(2, T.i16)
-    words = []
-    for word in range_constexpr(VEC // 4):
-        packed_word = fx.Vector.filled(2, 0, fx.Int16).ir_value()
-        for pair in range_constexpr(2):
-            v = word * 4 + pair * 2
-            packed_word = rocdl.cvt_scalef32_pk_fp8_f32(
-                pk_ty, packed_word,
-                vals[v].ir_value(), vals[v + 1].ir_value(),
-                block_scale.ir_value(), pair)
-        words.append(fx.Vector(packed_word).bitcast(fx.Int32)[0])
-    return words, e8m0, is_leader
+    return _fp8_pack_words(vals[:VEC], e8m0), e8m0, is_leader
 
 
 def _fp8_encode8_quad(vals):
@@ -1556,26 +1584,8 @@ def _fp8_encode8_quad(vals):
         local_max = local_max.maximumf(fabs_f32(vals[q]))
     for off in (1, 2):
         local_max = local_max.maximumf(fx.Float32(dpp_utils.dpp_xor_f32(local_max, off)))
-    max_bits = local_max.bitcast(fx.Int32)
-    working_bits = (local_max * fx.Int32(0x3B124925).bitcast(fx.Float32)).bitcast(fx.Int32)
-    mantissa = working_bits & fx.Int32(0x7FFFFF)
-    biased_exp = (working_bits >> fx.Int32(23)) & fx.Int32(0xFF)
-    e8m0 = (mantissa != fx.Int32(0)).select(biased_exp + fx.Int32(1), biased_exp)
-    e8m0 = (e8m0 > fx.Int32(0xFF)).select(fx.Int32(0xFF), e8m0)
-    e8m0 = (max_bits == fx.Int32(0)).select(fx.Int32(0), e8m0)
-    block_scale = (e8m0 << fx.Int32(23)).bitcast(Float32)
-    pk_ty = T.vec(2, T.i16)
-    words = []
-    for word in range_constexpr(len(vals) // 4):
-        packed_word = fx.Vector.filled(2, 0, fx.Int16).ir_value()
-        for pair in range_constexpr(2):
-            v = word * 4 + pair * 2
-            packed_word = rocdl.cvt_scalef32_pk_fp8_f32(
-                pk_ty, packed_word,
-                vals[v].ir_value(), vals[v + 1].ir_value(),
-                block_scale.ir_value(), pair)
-        words.append(fx.Vector(packed_word).bitcast(fx.Int32)[0])
-    return words, e8m0
+    e8m0 = _fp8_block_e8m0(local_max)
+    return _fp8_pack_words(vals, e8m0), e8m0
 
 
 def _fp8_decode8(packed2, scale_e8m0):

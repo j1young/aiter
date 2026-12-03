@@ -56,7 +56,12 @@ from ..mxfp4_gemm_common import (
     num_n_blocks_for,
 )
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
-from .common import _e8m0_from_amax
+from .common import (
+    _e8m0_from_amax,
+    fnuz_e8m0_from_amax,
+    fnuz_pack4,
+    target_has_scaled_cvt,
+)
 
 
 def _scalar_store(tiles, idx, value, numeric_cls):
@@ -898,10 +903,25 @@ def _gemm1_body_m16(
         lm_i = _inline_dpp_quad_amax(fx.Int32(_raw(local_max).bitcast(T.i32)))
         local_max = fx.Float32(_raw(lm_i).bitcast(T.f32))
 
-        e8m0, qscale = _e8m0_from_amax(local_max, max_norm=448.0 if is_f8_a else 6.0)
-        qscale_raw = _raw(qscale)
+        # gfx942 writes h1 as E4M3FNUZ (see common.py); FP4 h1 needs CDNA4.
+        h1_fnuz = is_f8_a and not target_has_scaled_cvt()
+        if const_expr(h1_fnuz):
+            e8m0, h1_inv = fnuz_e8m0_from_amax(local_max)
+        else:
+            e8m0, qscale = _e8m0_from_amax(
+                local_max, max_norm=448.0 if is_f8_a else 6.0
+            )
+            qscale_raw = _raw(qscale)
         words = []
-        if const_expr(is_f8_a):
+        if const_expr(h1_fnuz):
+            for word in range_constexpr(2):
+                words.append(fnuz_pack4(result[word * 4 : word * 4 + 4], h1_inv))
+            byte_pos = (
+                n_block_idx * fx.Int32(BN_INT)
+                + wave_grp * fx.Int32(32)
+                + kk * fx.Int32(8)
+            )
+        elif const_expr(is_f8_a):
             for word in range_constexpr(2):
                 packed = fx.full(2, 0, fx.Int16)
                 for pair in range_constexpr(2):
