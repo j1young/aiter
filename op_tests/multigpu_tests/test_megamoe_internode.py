@@ -46,6 +46,9 @@ Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
 rank-mixed-skew generator keeps rank selection balanced and concentrates
 expert load on the first half of the ranks, providing a different control.
+rr-spread and rr-adjacent are round-robin routes that need no model: token i
+takes experts (i + j * stride) % E, with stride E // topk (every rank, when
+topk >= EP size) or 1 (one or two ranks).
 """
 
 from __future__ import annotations
@@ -78,6 +81,8 @@ FIXTURES = (
     "file",
     "hot-rank0",
     "rank-mixed-skew",
+    "rr-adjacent",
+    "rr-spread",
     "zipf-1.0",
     "zipf-1.2",
 )
@@ -363,7 +368,14 @@ def fixture_route(fixture, topk):
         return "permuted-arbitrary-topk", 4
     if fixture == "file":
         return "file", topk
-    if fixture in ("hot-rank0", "rank-mixed-skew", "zipf-1.0", "zipf-1.2"):
+    if fixture in (
+        "hot-rank0",
+        "rank-mixed-skew",
+        "rr-adjacent",
+        "rr-spread",
+        "zipf-1.0",
+        "zipf-1.2",
+    ):
         return fixture, topk
     return "rank-balanced-hot", topk
 
@@ -616,6 +628,8 @@ ROUTE_PATTERNS = (
     "file",
     "hot-rank0",
     "rank-mixed-skew",
+    "rr-adjacent",
+    "rr-spread",
     "zipf-1.0",
     "zipf-1.2",
 )
@@ -646,6 +660,30 @@ def _balanced_perm(d, key, experts, ep_size):
         slots[r] += 1
         rank_load[r] += int(load[e])
     return phys
+
+
+def _round_robin_routes(shape, rank, device, *, spread, seed):
+    """Round-robin routes, no model needed: global token ``i = rank * T + t``
+    takes experts ``(i + j * stride) % E`` for ``j < topk``.
+
+    ``spread`` uses stride ``E // topk``: a token's experts are evenly spaced, so
+    with ``topk >= ep_size`` it reaches every rank (the widest fan-out).
+    Otherwise the stride is 1: adjacent experts, one or two ranks per token (the
+    narrowest). Expert load is uniform either way. Weights are positive and sum
+    to one per token.
+    """
+    import torch
+
+    stride = shape.experts // shape.topk if spread else 1
+    if stride < 1:
+        raise ValueError("round-robin routes need experts >= topk")
+    token = rank * shape.tokens + torch.arange(shape.tokens, dtype=torch.int64)
+    slot = torch.arange(shape.topk, dtype=torch.int64) * stride
+    ids = ((token[:, None] + slot[None, :]) % shape.experts).to(torch.int32)
+    generator = torch.Generator().manual_seed(seed + rank)
+    weights = torch.rand(shape.tokens, shape.topk, generator=generator) + 0.05
+    weights = weights / weights.sum(-1, keepdim=True)
+    return ids.to(device).contiguous(), weights.to(device).contiguous()
 
 
 def _file_routes(shape, rank, device):
@@ -746,6 +784,10 @@ def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights)
         )
     elif route_pattern == "file":
         topk_ids, route_weights, route_meta = _file_routes(shape, rank, device)
+    elif route_pattern in ("rr-adjacent", "rr-spread"):
+        topk_ids, route_weights = _round_robin_routes(
+            shape, rank, device, spread=route_pattern == "rr-spread", seed=seed
+        )
     elif route_pattern == "permuted-arbitrary-topk":
         if shape.topk != 16:
             raise ValueError("the permuted fixture is defined for topk=16 only")
