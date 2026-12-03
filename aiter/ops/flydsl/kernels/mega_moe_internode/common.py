@@ -48,6 +48,11 @@ def target_has_scaled_cvt() -> bool:
     return str(get_rocm_arch() or "").startswith("gfx95")
 
 
+def target_has_scaled_mfma() -> bool:
+    """Whether the target has mfma_scale_f32_16x16x128_f8f6f4 (CDNA4, with the converts)."""
+    return target_has_scaled_cvt()
+
+
 def fnuz_e8m0_from_amax(amax_f32):
     """E4M3FNUZ 1x32 block scale of a non-negative f32 block maximum.
 

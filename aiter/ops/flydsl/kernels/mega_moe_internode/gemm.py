@@ -27,8 +27,10 @@ from aiter.ops.flydsl.kernels.gemm_common_gfx1250 import (
 from .. import buffer_ops
 from ..kernels_common import LOG2E
 from ..mega_moe.gemm2 import mma_one_j, scale_mma_atoms, scale_view
+from ..moe_2stage_a16wmix.gemm1_a8w4_gfx942 import _fp4x8_to_fp8x8, _to_k8_order
 from ..mxfp4_gemm_common import (
     _buffer_rsrc,
+    _e8m0_byte_to_f32,
     _fabs_f32,
     _global_i32_at,
     _global_i32_buffer_tiles,
@@ -61,6 +63,7 @@ from .common import (
     fnuz_e8m0_from_amax,
     fnuz_pack4,
     target_has_scaled_cvt,
+    target_has_scaled_mfma,
 )
 
 
@@ -185,6 +188,13 @@ def _gemm1_body_m16(
     assert BN == 256, f"GMM1 BN must be 256, got {BN}"
     assert BM in (32, 64, 96, 128), f"unsupported GMM1 BM: {BM}"
     assert BM != 96 or is_f8_a, "GMM1 BM96 requires FP8 activation"
+    # CDNA3 (gfx942) has neither the scaled MFMA nor a 16-byte LDS DMA: A is
+    # staged through VGPRs and the K loop is _k_loop_fp8_mfma. Its 64 KB LDS
+    # holds the BM 32 accumulator only.
+    k32 = not target_has_scaled_mfma()
+    assert not k32 or (
+        is_f8_a and BM == 32
+    ), "GMM1 without the scaled MFMA needs FP8 activation and BM 32"
     # 8 waves per CTA (PR6881 layout, two waves per SIMD at <= 256 registers):
     # each wave takes all BM rows of a 32-column slice (16 gate + 16 up), so the
     # CTA reads B once; the B-scale word holds an n0 pair and the odd wave shifts
@@ -313,7 +323,55 @@ def _gemm1_body_m16(
         else:
             _issue_a_load_lds(slot, kt)
 
+    def a_stage_load(kt):
+        """This wave's A rows of K tile kt into VGPRs, 16 B per lane, zero for pad rows."""
+        staged = []
+        for sub in range_constexpr(kDmaW):
+            lds_row = wave * fx.Int32(A_ROWS_W) + fx.Int32(sub * DMA_ROWS)
+            if const_expr(is_f8_a):
+                mask = lds_swizzle_mask_f8(lds_row + lane_div_16, KH_TILE)
+                lane_col = lane_mod_16 * fx.Int32(16)
+            else:
+                mask = _lds_swizzle_mask(lds_row + lane_div_8)
+                lane_col = lane_mod_8 * fx.Int32(16)
+            actual_row = cached_actual_row[sub]
+            valid_row = (actual_row >= fx.Int32(0)) & (actual_row < i32_ntok)
+            safe_row = valid_row.select(actual_row, fx.Int32(0))
+            address = (
+                fx.Int64(arg_aq)
+                + fx.Int64(safe_row) * fx.Int64(A_ROW_BYTES)
+                + fx.Int64(lane_col ^ mask)
+                + fx.Int64(kt * KH_TILE)
+            )
+            pointer_type = fx.PointerType.get(
+                fx.Int32.ir_type, fx.AddressSpace.Global, 16
+            )
+            values = fx.Vector(
+                fx.ptr_load(
+                    fx.inttoptr(pointer_type, address),
+                    result_type=fx.Vector.make_type(4, fx.Int32),
+                )
+            )
+            staged.append(valid_row.select(values, fx.Vector.filled(4, 0, fx.Int32)))
+        return staged
+
+    def a_stage_store(slot, staged):
+        for sub in range_constexpr(kDmaW):
+            lds_row = wave * fx.Int32(A_ROWS_W) + fx.Int32(sub * DMA_ROWS)
+            off = fx.Int32(slot * (BM * KH_TILE)) + lds_row * fx.Int32(KH_TILE)
+            destination = fx.add_offset(
+                fx.recast_iter(fx.Int32, lds_raw_ptr),
+                (off + lane * fx.Int32(16)) // fx.Int32(4),
+            )
+            fx.ptr_store(staged[sub], destination)
+
     def _issue_a_load_lds(slot, kt):
+        if const_expr(aqin_row_base):
+            a_stage_store(slot, a_stage_load(kt))
+        else:
+            _issue_a_dma(slot, kt)
+
+    def _issue_a_dma(slot, kt):
         rows = cached_actual_row
         for sub in range_constexpr(kDmaW):
             lds_row = wave * fx.Int32(A_ROWS_W) + fx.Int32(sub * DMA_ROWS)
@@ -324,44 +382,18 @@ def _gemm1_body_m16(
                 mask = _lds_swizzle_mask(lds_row + lane_div_8)
                 lane_col = lane_mod_8 * fx.Int32(16)
             off = fx.Int32(slot * (BM * KH_TILE)) + lds_row * fx.Int32(KH_TILE)
-            if const_expr(aqin_row_base):
-                actual_row = rows[sub]
-                valid_row = (actual_row >= fx.Int32(0)) & (actual_row < i32_ntok)
-                safe_row = valid_row.select(actual_row, fx.Int32(0))
-                address = (
-                    fx.Int64(arg_aq)
-                    + fx.Int64(safe_row) * fx.Int64(A_ROW_BYTES)
-                    + fx.Int64(lane_col ^ mask)
-                    + fx.Int64(kt * KH_TILE)
-                )
-                pointer_type = fx.PointerType.get(
-                    fx.Int32.ir_type, fx.AddressSpace.Global, 16
-                )
-                values = fx.Vector(
-                    fx.ptr_load(
-                        fx.inttoptr(pointer_type, address),
-                        result_type=fx.Vector.make_type(4, fx.Int32),
-                    )
-                )
-                values = valid_row.select(values, fx.Vector.filled(4, 0, fx.Int32))
-                destination = fx.add_offset(
-                    fx.recast_iter(fx.Int32, lds_raw_ptr),
-                    (off + lane * fx.Int32(16)) // fx.Int32(4),
-                )
-                fx.ptr_store(values, destination)
-            else:
-                voffset = (lane_col ^ mask) + rows[sub] * fx.Int32(A_ROW_BYTES)
-                # A wave-uniform LDS base, with 16B per lane.
-                rocdl.raw_ptr_buffer_load_lds(
-                    aq_rsrc,
-                    _lds_ptr3(_lds_base_i32, off),
-                    fx.Int32(16),
-                    voffset,
-                    fx.Int32(kt * KH_TILE),
-                    fx.Int32(0),
-                    fx.Int32(0),
-                    **_scope_attrs(slot),
-                )
+            voffset = (lane_col ^ mask) + rows[sub] * fx.Int32(A_ROW_BYTES)
+            # A wave-uniform LDS base, with 16B per lane.
+            rocdl.raw_ptr_buffer_load_lds(
+                aq_rsrc,
+                _lds_ptr3(_lds_base_i32, off),
+                fx.Int32(16),
+                voffset,
+                fx.Int32(kt * KH_TILE),
+                fx.Int32(0),
+                fx.Int32(0),
+                **_scope_attrs(slot),
+            )
 
     def issue_a_ds_read(slot, first_m=0, count_m=kMChunks):
         mask = (
@@ -457,6 +489,14 @@ def _gemm1_body_m16(
             row0 = m_row + sub * fx.Int32(32) + n_lane
             ra = _global_i32_at(arg_mind, row0)
             rb = _global_i32_at(arg_mind, row0 + fx.Int32(16))
+            if const_expr(k32):
+                # Pad rows index out of range. Their A bytes load as zero, but
+                # the scale is applied to the MFMA result here, where a stray
+                # E8M0 0xFF would make 0 * inf: give them scale 1.0 instead.
+                va = (ra >= fx.Int32(0)) & (ra < i32_ntok)
+                vb = (rb >= fx.Int32(0)) & (rb < i32_ntok)
+                ra = va.select(ra, fx.Int32(0))
+                rb = vb.select(rb, fx.Int32(0))
             da = ra * fx.Int32(_GS_ROW_DW) + ku * fx.Int32(2)
             db = rb * fx.Int32(_GS_ROW_DW) + ku * fx.Int32(2)
             # Carry one LDS byte base through the prologue; k*16 dwords is immediate.
@@ -464,17 +504,21 @@ def _gemm1_body_m16(
             sub = (
                 sub * fx.Int32(kAS_per_chunk_dw) + ku * fx.Int32(64) + n_lane
             ) * fx.Int32(4)
-            loads.append(
-                (
-                    sub,
-                    n_lane,
-                    ku,
-                    _global_i32_at(arg_ascale, da),
-                    _global_i32_at(arg_ascale, da + fx.Int32(1)),
-                    _global_i32_at(arg_ascale, db),
-                    _global_i32_at(arg_ascale, db + fx.Int32(1)),
-                )
-            )
+            words = [
+                _global_i32_at(arg_ascale, da),
+                _global_i32_at(arg_ascale, da + fx.Int32(1)),
+                _global_i32_at(arg_ascale, db),
+                _global_i32_at(arg_ascale, db + fx.Int32(1)),
+            ]
+            if const_expr(k32):
+                ones = fx.Int32(0x7F7F7F7F)
+                words = [
+                    va.select(words[0], ones),
+                    va.select(words[1], ones),
+                    vb.select(words[2], ones),
+                    vb.select(words[3], ones),
+                ]
+            loads.append((sub, n_lane, ku, *words))
         return loads
 
     def gather_a_scale_write(loads):
@@ -663,107 +707,285 @@ def _gemm1_body_m16(
             n += _A_DMA_PER_STEP + _B_VMEM_PER_STEP
         return n
 
-    gs_loads = gather_a_scale_issue()
-    for K_C in range_constexpr(kStages):
-        if const_expr(K_C < K_TILES_TOTAL):
-            rocdl.sched_barrier(0)
-            issue_a_load_lds(K_C % 3, K_C)
-            rocdl.sched_barrier(0)
-            for j in range_constexpr(NJW):
-                issue_b_load_j(b[K_C], K_C, j)
-            issue_b_scale_load(b_scale_v[K_C], K_C)
-            rocdl.sched_barrier(0)
-    gather_a_scale_write(gs_loads)
-    _wait_lds_barrier(_vmcnt_after_a(0))
-    for kt in range_constexpr(K_TILES_TOTAL):
-        has_next = kt + 1 < K_TILES_TOTAL
-        refill = kt + kStages < K_TILES_TOTAL
-        slot_b = kt % kStages
-        if const_expr(refill):
-            rocdl.sched_barrier(0)
-            issue_a_load_lds((kt + kStages) % 3, kt + kStages)
-            rocdl.sched_barrier(0)
-        bs_cur = _bs_use(b_scale_v[slot_b])
-        if const_expr(is_f8_a and BM == 96):
-            asc_cur = issue_a_scale_ds_read(kt)
-            # Keep the first four M16 slices streamed as in production.
-            for first_m in range_constexpr(kMChunks - 2):
+    def _k_loop_scaled_mfma():
+        gs_loads = gather_a_scale_issue()
+        for K_C in range_constexpr(kStages):
+            if const_expr(K_C < K_TILES_TOTAL):
                 rocdl.sched_barrier(0)
-                a_cur = issue_a_ds_read(kt % 3, first_m, 1)
+                issue_a_load_lds(K_C % 3, K_C)
+                rocdl.sched_barrier(0)
+                for j in range_constexpr(NJW):
+                    issue_b_load_j(b[K_C], K_C, j)
+                issue_b_scale_load(b_scale_v[K_C], K_C)
+                rocdl.sched_barrier(0)
+        gather_a_scale_write(gs_loads)
+        _wait_lds_barrier(_vmcnt_after_a(0))
+        for kt in range_constexpr(K_TILES_TOTAL):
+            has_next = kt + 1 < K_TILES_TOTAL
+            refill = kt + kStages < K_TILES_TOTAL
+            slot_b = kt % kStages
+            if const_expr(refill):
+                rocdl.sched_barrier(0)
+                issue_a_load_lds((kt + kStages) % 3, kt + kStages)
+                rocdl.sched_barrier(0)
+            bs_cur = _bs_use(b_scale_v[slot_b])
+            if const_expr(is_f8_a and BM == 96):
+                asc_cur = issue_a_scale_ds_read(kt)
+                # Keep the first four M16 slices streamed as in production.
+                for first_m in range_constexpr(kMChunks - 2):
+                    rocdl.sched_barrier(0)
+                    a_cur = issue_a_ds_read(kt % 3, first_m, 1)
+                    for J in range_constexpr(NJW):
+                        mfma_row(
+                            b[slot_b],
+                            a_cur,
+                            asc_cur,
+                            bs_cur,
+                            J,
+                            first_m,
+                            init=(kt == 0),
+                        )
+                        rocdl.sched_barrier(0)
+                # Keep only the last two M16 A fragments live across J0/J1.
+                # J0 can then refill B without duplicating A LDS reads. Existing
+                # scheduling barriers enforce the measured producer/consumer order;
+                # no stable high-level copy operation expresses that compiler fence.
+                a_tail = issue_a_ds_read(kt % 3, kMChunks - 2, 2)
                 for J in range_constexpr(NJW):
-                    mfma_row(
-                        b[slot_b],
-                        a_cur,
-                        asc_cur,
-                        bs_cur,
-                        J,
-                        first_m,
-                        init=(kt == 0),
-                    )
-                    rocdl.sched_barrier(0)
-            # Keep only the last two M16 A fragments live across J0/J1.
-            # J0 can then refill B without duplicating A LDS reads. Existing
-            # scheduling barriers enforce the measured producer/consumer order;
-            # no stable high-level copy operation expresses that compiler fence.
-            a_tail = issue_a_ds_read(kt % 3, kMChunks - 2, 2)
-            for J in range_constexpr(NJW):
-                for first_m in range_constexpr(kMChunks - 2, kMChunks):
-                    mfma_row(
-                        b[slot_b],
-                        a_tail,
-                        asc_cur,
-                        bs_cur,
-                        J,
-                        first_m,
-                        init=(kt == 0),
-                    )
-                    rocdl.sched_barrier(0)
-                if const_expr(refill):
-                    issue_b_load_j(b[slot_b], kt + kStages, J)
-                rocdl.sched_barrier(0)
-        elif const_expr(is_f8_a and BM in (96, 128)):
-            asc_cur = issue_a_scale_ds_read(kt)
-            # Retain every B operand until both M halves consume it. No A
-            # fragment survives across halves; B prefetch happens only once.
-            for first_m in range_constexpr(kMChunks):
-                rocdl.sched_barrier(0)
-                a_cur = issue_a_ds_read(kt % 3, first_m, 1)
-                for J in range_constexpr(NJW):
-                    mfma_row(
-                        b[slot_b],
-                        a_cur,
-                        asc_cur,
-                        bs_cur,
-                        J,
-                        first_m,
-                        init=(kt == 0),
-                    )
-                    rocdl.sched_barrier(0)
-                    if const_expr(refill and first_m + 1 == kMChunks):
+                    for first_m in range_constexpr(kMChunks - 2, kMChunks):
+                        mfma_row(
+                            b[slot_b],
+                            a_tail,
+                            asc_cur,
+                            bs_cur,
+                            J,
+                            first_m,
+                            init=(kt == 0),
+                        )
+                        rocdl.sched_barrier(0)
+                    if const_expr(refill):
                         issue_b_load_j(b[slot_b], kt + kStages, J)
                     rocdl.sched_barrier(0)
-        else:
-            if const_expr(BM == 128):
+            elif const_expr(is_f8_a and BM in (96, 128)):
                 asc_cur = issue_a_scale_ds_read(kt)
-                a_cur = issue_a_ds_read(kt % 3)
-            else:
-                a_cur = issue_a_ds_read(kt % 3)
-                asc_cur = issue_a_scale_ds_read(kt)
-            for J in range_constexpr(NJW):
-                if const_expr(BM != 128):
+                # Retain every B operand until both M halves consume it. No A
+                # fragment survives across halves; B prefetch happens only once.
+                for first_m in range_constexpr(kMChunks):
                     rocdl.sched_barrier(0)
-                    rocdl.s_setprio(1)
-                mfma_cluster(b[slot_b], a_cur, asc_cur, bs_cur, J, init=(kt == 0))
-                if const_expr(BM != 128):
-                    rocdl.s_setprio(0)
-                rocdl.sched_barrier(0)
-                if const_expr(refill):
-                    issue_b_load_j(b[slot_b], kt + kStages, J)
-                rocdl.sched_barrier(0)
-        if const_expr(refill):
-            issue_b_scale_load(b_scale_v[slot_b], kt + kStages)
-        if const_expr(has_next):
-            _wait_lds_barrier(_vmcnt_after_a(kt + 1))
+                    a_cur = issue_a_ds_read(kt % 3, first_m, 1)
+                    for J in range_constexpr(NJW):
+                        mfma_row(
+                            b[slot_b],
+                            a_cur,
+                            asc_cur,
+                            bs_cur,
+                            J,
+                            first_m,
+                            init=(kt == 0),
+                        )
+                        rocdl.sched_barrier(0)
+                        if const_expr(refill and first_m + 1 == kMChunks):
+                            issue_b_load_j(b[slot_b], kt + kStages, J)
+                        rocdl.sched_barrier(0)
+            else:
+                if const_expr(BM == 128):
+                    asc_cur = issue_a_scale_ds_read(kt)
+                    a_cur = issue_a_ds_read(kt % 3)
+                else:
+                    a_cur = issue_a_ds_read(kt % 3)
+                    asc_cur = issue_a_scale_ds_read(kt)
+                for J in range_constexpr(NJW):
+                    if const_expr(BM != 128):
+                        rocdl.sched_barrier(0)
+                        rocdl.s_setprio(1)
+                    mfma_cluster(b[slot_b], a_cur, asc_cur, bs_cur, J, init=(kt == 0))
+                    if const_expr(BM != 128):
+                        rocdl.s_setprio(0)
+                    rocdl.sched_barrier(0)
+                    if const_expr(refill):
+                        issue_b_load_j(b[slot_b], kt + kStages, J)
+                    rocdl.sched_barrier(0)
+            if const_expr(refill):
+                issue_b_scale_load(b_scale_v[slot_b], kt + kStages)
+            if const_expr(has_next):
+                _wait_lds_barrier(_vmcnt_after_a(kt + 1))
+
+    def _k_loop_fp8_mfma():
+        """CDNA3 K loop: one fp8 MFMA 16x16x32 per 1x32 MX block.
+
+        The scaled MFMA applies the E8M0 block scales of A and W inside the
+        instruction; here ``acc += s_a[row] * s_w[col] * mfma(a, w)`` does it
+        on each block's result. W nibbles become E4M3FNUZ bytes
+        (``_fp4x8_to_fp8x8``), which hold every E2M1 value exactly. Weights and
+        scales keep the CDNA4 layout: a lane reads its 8 K values of block t
+        out of the bytes the scaled MFMA gives to lane group t.
+        """
+        NBLK = BK // 32  # MX blocks (= MFMA K steps) per K tile
+        fp8_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 32, fx.Float8E4M3FNUZ))
+        bq_word_tiles = _global_i32_buffer_tiles(arg_bq, BQ_BYTES, 1)
+
+        def fp8_frag(v_i64):
+            frag = fx.make_rmem_tensor(fx.make_layout(8, 1), fx.Float8E4M3FNUZ)
+            frag.store(Vec.from_elements([v_i64], fx.Int64).bitcast(fx.Float8E4M3FNUZ))
+            return frag
+
+        def mfma(a_i64, b_i64):
+            out = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Float32)
+            out.store(zero4)
+            fx.gemm(fp8_atom, out, fp8_frag(a_i64), fp8_frag(b_i64), out)
+            return fx.memref_load_vec(out)
+
+        def a_frags(slot):
+            # a[i][t]: K block t of M16 chunk i; lane (row, g) takes bytes g*8..g*8+7.
+            mask = lds_swizzle_mask_f8(lane_mod_16, KH_TILE)
+            a = [[None] * NBLK for _ in range(kMChunks)]
+            for t in range_constexpr(NBLK):
+                lds_col = (lane_div_16 * fx.Int32(8) + fx.Int32(t * 32)) ^ mask
+                lane_ptr = fx.add_offset(
+                    fx.recast_iter(fx.Uint8, lds_raw_ptr),
+                    lane_mod_16 * fx.Int32(KH_TILE) + lds_col,
+                )
+                for i in range_constexpr(kMChunks):
+                    block_off = (slot * BM + i * 16) * KH_TILE
+                    raw = llvm.LoadOp(
+                        T.i64,
+                        fx.to_llvm_ptr(fx.add_offset(lane_ptr, block_off)),
+                        alignment=8,
+                        **_scope_attrs(slot),
+                    ).result
+                    # The FP4 decode yields even then odd K; give A the same order.
+                    a[i][t] = _to_k8_order(fx.Int64(raw))
+            return a
+
+        def a_scales(kt):
+            # asc[q][r]: scale dword of row g*4+r for blocks q and 4+q, in the
+            # layout gather_a_scale_write builds (byte = half * 2 + M16 chunk).
+            asc = []
+            for q in range_constexpr(4):
+                lds_b = (lane_div_16 * fx.Int32(4) + fx.Int32(q * 16)) * fx.Int32(
+                    4
+                ) + fx.Int32(kt * 64 * 4)
+                asc.append(
+                    Vec(
+                        llvm.LoadOp(
+                            Vec.make_type(4, fx.Int32),
+                            _lds_ptr3(_asc_base_i32, lds_b),
+                            alignment=16,
+                            **_scope_attrs(kAStages),
+                        ).result
+                    )
+                )
+            return asc
+
+        def b_load(K_C):
+            # bq[J][t]: 8 nibbles of block t. The (16, 16) preshuffle stores one
+            # MX block per lane-group slot, 16 B per column.
+            bq = [[None] * NBLK for _ in range(NJW)]
+            for J in range_constexpr(NJW):
+                for t in range_constexpr(NBLK):
+                    v = (
+                        fx.Int32((K_C * NBLK + t) * 256)
+                        + lane_mod_16 * fx.Int32(16)
+                        + lane_div_16 * fx.Int32(4)
+                    )
+                    r = fx.make_rmem_tensor(bscale_reg_lay, fx.Int32)
+                    fx.copy(
+                        bscale_copy_atom,
+                        fx.slice(bq_word_tiles, (None, v // fx.Int32(4))),
+                        r,
+                        soffset=b_load_s_base[J] // fx.Int32(4),
+                    )
+                    bq[J][t] = r.load()[0]
+            return bq
+
+        def b_scale_load(K_C):
+            # bsc[mw][q]: scale dword of this lane's column for blocks q and 4+q
+            # (byte = half * 2 + n0 parity).
+            bsc = [[None] * 4 for _ in range(2)]
+            K_C_HI = K_C // 16
+            imm = (K_C - K_C_HI * 16) * (kBS_stride_k0_dw * 4)
+            for mw in range_constexpr(2):
+                s_off = b_scale_s_base[mw] if K_C_HI == 0 else b_scale_s_base_hi[mw]
+                for q in range_constexpr(4):
+                    idx = lane_mod_16 + fx.Int32(q * 16 + imm // 4)
+                    r = fx.make_rmem_tensor(bscale_reg_lay, fx.Int32)
+                    fx.copy(
+                        bscale_copy_atom,
+                        fx.slice(bscale_tiles, (None, idx)),
+                        r,
+                        soffset=s_off // fx.Int32(4),
+                    )
+                    bsc[mw][q] = r.load()[0]
+            return bsc
+
+        n0_parity = wave % fx.Int32(2)
+
+        def compute(a, asc, bq, bsc):
+            # One 128-wide K group at a time: issue its MFMAs, then scale and
+            # accumulate, so no result is consumed right after it is produced.
+            for half in range_constexpr(NBLK // 4):
+                prod = {}
+                for q in range_constexpr(4):
+                    t = half * 4 + q
+                    for J in range_constexpr(NJW):
+                        w8 = _fp4x8_to_fp8x8(bq[J][t])
+                        for i in range_constexpr(kMChunks):
+                            prod[(q, J, i)] = mfma(a[i][t], w8)
+                for q in range_constexpr(4):
+                    sa = [
+                        Vec.from_elements(
+                            [
+                                _e8m0_byte_to_f32(
+                                    fx.Int32(asc[q][r]), fx.Int32(half * 2 + i)
+                                )
+                                for r in range_constexpr(4)
+                            ],
+                            fx.Float32,
+                        )
+                        for i in range_constexpr(kMChunks)
+                    ]
+                    for J in range_constexpr(NJW):
+                        sw = _e8m0_byte_to_f32(
+                            fx.Int32(bsc[J % 2][q]), fx.Int32(half * 2) + n0_parity
+                        )
+                        sw4 = Vec.from_elements([sw] * 4, fx.Float32)
+                        for i in range_constexpr(kMChunks):
+                            accm[i][J] = fx.math.fma(
+                                Vec(prod[(q, J, i)]), sa[i] * sw4, Vec(accm[i][J])
+                            )
+
+        def step_barrier():
+            # lgkmcnt(0) retires this wave's LDS writes; the bare s_barrier (see
+            # _wait_lds_barrier) then orders them before every wave's reads.
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
+
+        for i in range_constexpr(kMChunks):
+            for J in range_constexpr(NJW):
+                accm[i][J] = zero4
+        gs_loads = gather_a_scale_issue()
+        a_next = a_stage_load(0)
+        bq, bsc = b_load(0), b_scale_load(0)
+        gather_a_scale_write(gs_loads)
+        a_stage_store(0, a_next)
+        step_barrier()
+        for kt in range_constexpr(K_TILES_TOTAL):
+            has_next = kt + 1 < K_TILES_TOTAL
+            if const_expr(has_next):
+                # Global loads of the next tile fly during this tile's MFMAs.
+                a_next = a_stage_load(kt + 1)
+                bq_next, bsc_next = b_load(kt + 1), b_scale_load(kt + 1)
+            compute(a_frags(kt % kAStages), a_scales(kt), bq, bsc)
+            if const_expr(has_next):
+                # Slot (kt + 1) % 3 was last read two steps ago.
+                a_stage_store((kt + 1) % kAStages, a_next)
+                bq, bsc = bq_next, bsc_next
+                step_barrier()
+
+    if const_expr(k32):
+        _k_loop_fp8_mfma()
+    else:
+        _k_loop_scaled_mfma()
 
     gpu.barrier()
 
@@ -1033,6 +1255,107 @@ def _gemm1_body_m16(
 # the JIT function name itself layout-versioned.  FlyDSL keys its persistent
 # cache by JIT function, not only by the emitted GPU symbol.
 _gemm1_body = _gemm1_body_m16
+
+
+_GEMM1_ALONE = {}
+
+
+def get_gemm1_alone(
+    hidden: int,
+    inter: int,
+    experts: int,
+    *,
+    a_dtype: str = "fp8",
+    tile_group: int = 1,
+    activation: str = "silu",
+):
+    """GEMM1 outside the fused stage-1 kernel, one GPU, for tests and benchmarks.
+
+    ``launch(aq, ascale, w1, w1_scale, tile_expert, tile_row, h1, h1_scale,
+    ntok, m_blocks, stream)`` takes device addresses in the layouts stage 1
+    hands to ``_gemm1_body``: ``aq`` [ntok, hidden] activation bytes with
+    [ntok, hidden // 32] E8M0 scales, weights from
+    ``MegaMoEInternode.prepare_weights``, one expert id per m-block and one
+    source row per tile row (out of range for a pad row). It writes
+    ``m_blocks * 32 * tile_group`` rows of h1 and their scales.
+    """
+    key = (int(hidden), int(inter), int(experts), a_dtype, int(tile_group), activation)
+    if key in _GEMM1_ALONE:
+        return _GEMM1_ALONE[key]
+    BM, BN, BK = 32 * tile_group, 256, 256
+    n_blocks = num_n_blocks_for(2 * inter, BN)
+    kh_tile = BK if a_dtype == "fp8" else BK // 2
+    lds_bytes = _bm_constants(BM, BN, kh_tile, k_tiles_total_for(hidden, BK))[3]
+
+    @fx.struct
+    class SharedStorage:
+        raw: fx.Array[fx.Uint8, lds_bytes, 16]
+
+    name = f"megamoe_gemm1_alone_{a_dtype}_k{hidden}_n{inter}_e{experts}_bm{BM}"
+
+    @flyc.kernel(name=name, known_block_size=[512, 1, 1])
+    def gemm1_kernel(
+        aq: fx.Int64,
+        ascale: fx.Int64,
+        w1: fx.Int64,
+        w1_scale: fx.Int64,
+        tile_expert: fx.Int64,
+        tile_row: fx.Int64,
+        h1: fx.Int64,
+        h1_scale: fx.Int64,
+        ntok: fx.Int32,
+    ):
+        lds_raw = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+        tx = fx.Int32(fx.thread_idx.x)
+        _gemm1_body(
+            lds_raw,
+            aq,
+            ascale,
+            w1,
+            w1_scale,
+            tile_expert,
+            tile_row,
+            h1,
+            h1_scale,
+            fx.Int32(fx.block_idx.x),
+            tx & fx.Int32(63),
+            rocdl.readfirstlane(T.i32, tx // fx.Int32(64)),
+            ntok,
+            BM=BM,
+            BN=BN,
+            BK=BK,
+            K=hidden,
+            N_OUT=2 * inter,
+            NE=experts,
+            act=activation,
+            a_dtype=a_dtype,
+        )
+
+    @flyc.jit
+    def launch(
+        aq: fx.Int64,
+        ascale: fx.Int64,
+        w1: fx.Int64,
+        w1_scale: fx.Int64,
+        tile_expert: fx.Int64,
+        tile_row: fx.Int64,
+        h1: fx.Int64,
+        h1_scale: fx.Int64,
+        ntok: fx.Int32,
+        m_blocks: fx.Int32,
+        stream: fx.Stream,
+    ):
+        gemm1_kernel(
+            aq, ascale, w1, w1_scale, tile_expert, tile_row, h1, h1_scale, ntok
+        ).launch(
+            grid=(fx.Int64(m_blocks) * fx.Int64(n_blocks), 1, 1),
+            block=(512, 1, 1),
+            stream=stream,
+        )
+
+    launch.block_m = BM
+    _GEMM1_ALONE[key] = launch
+    return launch
 
 
 # Bank-conflict-free LDS layout for the f32 epilogue accumulator (BN=256 only).
