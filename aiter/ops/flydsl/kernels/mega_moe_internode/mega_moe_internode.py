@@ -34,7 +34,7 @@ from flydsl.utils import env
 from typing_extensions import Self
 
 from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight, shuffle_weight_a16w4
-from aiter.utility.fp4_utils import e8m0_shuffle, gfx942_mxfp8_block_exponent
+from aiter.utility.fp4_utils import e8m0_shuffle
 
 from ..mega_moe.quant import BLOCK as _QUANT_BLOCK
 from ..mega_moe.quant import per_1x32_mx_quant
@@ -65,7 +65,7 @@ from .mega_moe_internode_config import (
     select_stage2_sdma,
     select_stage2_waves,
 )
-from .quant import get_rail_record_quant
+from .quant import get_rail_record_quant, mx_fp8_fnuz_quant
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
 from .stage2 import (
@@ -1020,19 +1020,7 @@ class MegaMoEInternode:
                 torch.empty((0, self.model_dim // 32), dtype=torch.uint8, device=self.device),
             )
         if self._fnuz:
-            # Same rule as the record quant kernel on gfx942 (quant.py): the
-            # block exponent of gfx942_mxfp8_block_exponent, E4M3FNUZ codes.
-            blocks = x_bf16.float().view(tokens, self.model_dim // 32, 32)
-            e8m0 = gfx942_mxfp8_block_exponent(blocks.abs().amax(-1, keepdim=True)) + 127
-            codes = (blocks * torch.exp2(127.0 - e8m0.float())).to(self._fp8_dtype)
-            # E4M3FNUZ has no negative zero: 0x80 is NaN, so a value that
-            # rounds to -0 is stored as +0, as the kernel does.
-            raw = codes.view(torch.uint8)
-            raw.masked_fill_(raw == 0x80, 0)
-            return (
-                codes.view(tokens, self.model_dim),
-                e8m0.to(torch.uint8).view(tokens, self.model_dim // 32),
-            )
+            return mx_fp8_fnuz_quant(x_bf16)
         return per_1x32_mx_quant(x_bf16, quant_mode=self._activation_dtype)
 
     def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None):

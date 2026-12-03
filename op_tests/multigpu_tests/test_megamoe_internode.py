@@ -1093,6 +1093,15 @@ class PooledCommunicator:
         self._comm.destroy()
 
 
+def _fp8_dtype(torch):
+    """The card's FP8: E4M3FNUZ on gfx942, OCP E4M3 elsewhere."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() == "gfx942":
+        return torch.float8_e4m3fnuz
+    return torch.float8_e4m3fn
+
+
 class MoriSmallOp:
     """Quant + MORI dispatch + fused_moe + MORI combine.
 
@@ -1152,6 +1161,14 @@ class MoriSmallOp:
 
             self._quant_op = dynamic_per_group_scaled_quant
             data_type = shared.a_quant.dtype
+        elif _fp8_dtype(torch) is torch.float8_e4m3fnuz:
+            # gfx942 has no scaled FP8 convert: the operator's host rule.
+            from aiter.ops.flydsl.kernels.mega_moe_internode.quant import (
+                mx_fp8_fnuz_quant,
+            )
+
+            self._quant_op = lambda x, quant_mode="fp8": mx_fp8_fnuz_quant(x)
+            data_type = torch.float8_e4m3fnuz
         else:
             from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
 
@@ -1188,7 +1205,7 @@ class MoriSmallOp:
                     num_experts_per_rank=shape.local_experts,
                     num_experts_per_token=shape.topk,
                     data_type=torch.bfloat16,
-                    dispatch_data_type=torch.float8_e4m3fn,
+                    dispatch_data_type=data_type,
                     combine_data_type=torch.bfloat16,
                     scale_dim=shape.hidden // 32,
                     scale_type_size=1,
@@ -2097,7 +2114,9 @@ class Runner:
             path.forward()
             self.torch.cuda.synchronize(self.device)
         q_a = (
-            "torch.float8_e4m3fn" if path.quant == "a8w4" else "torch.float4_e2m1fn_x2"
+            str(_fp8_dtype(self.torch))
+            if path.quant == "a8w4"
+            else "torch.float4_e2m1fn_x2"
         )
         tune = self.gather(self.tune_log.take(q_a))
         res["tune"] = {

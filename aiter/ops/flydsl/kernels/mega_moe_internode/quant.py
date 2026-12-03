@@ -11,6 +11,7 @@ instruction for instruction; q and scale are bitwise identical.
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+import torch
 from flydsl.expr import const_expr, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import ReductionOp, T
@@ -23,6 +24,26 @@ from ..mega_moe.quant import (
 )
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 from .common import fnuz_e8m0_from_amax, fnuz_pack4, target_has_scaled_cvt
+
+
+def mx_fp8_fnuz_quant(x):
+    """Host 1x32 MXFP8 of ``x`` [T, H] in E4M3FNUZ, the FP8 of gfx942.
+
+    Returns ``(codes [T, H] float8_e4m3fnuz, E8M0 [T, H // 32] uint8)`` by the
+    rule of the record quant kernel on gfx942: the block exponent of
+    ``gfx942_mxfp8_block_exponent`` (the smallest with ``amax / 2**e <= 240``).
+    """
+    from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent
+
+    tokens, hidden = x.shape
+    blocks = x.float().view(tokens, hidden // 32, 32)
+    e8m0 = gfx942_mxfp8_block_exponent(blocks.abs().amax(-1, keepdim=True)) + 127
+    codes = (blocks * torch.exp2(127.0 - e8m0.float())).to(torch.float8_e4m3fnuz)
+    # E4M3FNUZ has no negative zero: 0x80 is NaN, so a value that rounds to -0
+    # is stored as +0, as the kernel does.
+    raw = codes.view(torch.uint8)
+    raw.masked_fill_(raw == 0x80, 0)
+    return codes.view(tokens, hidden), e8m0.to(torch.uint8).view(tokens, hidden // 32)
 
 
 def rail_record_layout(hidden: int, topk: int, activation_dtype: str = "fp4"):
