@@ -862,7 +862,9 @@ class MegaMoEInternode:
             "arrival_delta": arrival_delta, "arrival_delta_step": arrival_delta_step,
             "epoch_planes": tuple(s1.region(n).nbytes // 2 for n in _K1_EPOCH_PLANES),
             "a_tile_map_plane": a_tile_map.nbytes // 2,
-            "resident_ctas": self._device_cus * K1_CTAS_PER_CU,
+            # Stage1 and stage2 share one grid of WORKER_BLOCKS CTAs; a card with
+            # more CUs (MI300X: 304) must not widen the stage2 grid past it.
+            "resident_ctas": min(self._device_cus, WORKER_BLOCKS) * K1_CTAS_PER_CU,
             # Fused stage2 overlaps the rail with GEMM2 by doing the
             # remote-source m-blocks first (needs Stage1's local/remote split).
             "remote_first": bool(self._s1_tile["split_local"]),
