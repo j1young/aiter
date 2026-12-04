@@ -92,11 +92,11 @@ _gemm2 = importlib.import_module(_pkg.__name__ + ".gemm2_pipe")
 _FP4_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
-def run_torch(x, gfx):
+def run_torch(x, gfx, amax_floor=0.0):
     """MXFP8 1x32 reference: (codes uint8 [T, H], E8M0 uint8 [T, H/32], dequant fp32)."""
     tokens, hidden = x.shape
     blocks = x.float().view(tokens, hidden // 32, 32)
-    amax = blocks.abs().amax(-1, keepdim=True)
+    amax = blocks.abs().amax(-1, keepdim=True).clamp(min=amax_floor)
     if gfx == "gfx942":
         e8m0 = gfx942_mxfp8_block_exponent(amax) + 127
         fp8 = torch.float8_e4m3fnuz
@@ -161,7 +161,9 @@ def test_record_quant(tokens, capacity, hidden, topk):
         compiled(*args)
         return out
 
-    ref_q, ref_s, ref_x = run_torch(x, gfx)
+    # The record quant kernel starts its block maximum at 1e-10, so an all-zero
+    # block gets the scale of 1e-10, not E8M0 0. Its codes are zero either way.
+    ref_q, ref_s, ref_x = run_torch(x, gfx, amax_floor=1e-10)
     _, us = run_perftest(run)
 
     got_q = out[:tokens, off_q : off_q + hidden]
