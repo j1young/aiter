@@ -394,6 +394,11 @@ class MegaMoEInternode:
         gemm2_cu, _ = select_gemm2_grid(s2_tuned or None)
         self._gemm2_cu = gemm2_cu or WORKER_BLOCKS
         remote_first = bool(self._s1_tile["split_local"])
+        # MEGAMOE_EXP_REMOTE_FIRST=0 (bisect only): split stage1 with the plain stage2.
+        import os as _os_rf
+        self._exp_rf_off = _os_rf.environ.get("MEGAMOE_EXP_REMOTE_FIRST", "1") == "0"
+        if self._exp_rf_off:
+            remote_first = False
         # SDMA needs the remote-first fused kernel.
         self._stage2_sdma = bool(
             select_stage2_sdma(self.mtpr, s2_tuned or None)[0] and remote_first)
@@ -882,7 +887,7 @@ class MegaMoEInternode:
             "resident_ctas": min(self._device_cus, WORKER_BLOCKS) * K1_CTAS_PER_CU,
             # Fused stage2 overlaps the rail with GEMM2 by doing the
             # remote-source m-blocks first (needs Stage1's local/remote split).
-            "remote_first": bool(self._s1_tile["split_local"]),
+            "remote_first": bool(self._s1_tile["split_local"]) and not self._exp_rf_off,
             "local_experts": self.epr, "tile_group": int(self._s1_tile["tile_group"]),
             "expert_count_plane": s1.region("expert_count").nbytes // 2,
             "gemm2_bm": self._gemm2_bm,

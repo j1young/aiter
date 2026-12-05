@@ -211,6 +211,9 @@ def _compile_stage1(
     G = int(layout.tile_group)
     import os as _os
     SKIP_EMPTY = static_g0 and G == 1 and _os.environ.get("MEGAMOE_SKIP_EMPTY_GROUPS", "0") == "1"
+    # MEGAMOE_EXP_SKIP_GEMM (timing only, wrong results): bit 0 skips every GEMM1 body, so the
+    # kernel keeps dispatch, row bookkeeping and group completion but no GEMM1 compute.
+    XSKIP_G1 = SKIP_EMPTY and (int(_os.environ.get("MEGAMOE_EXP_SKIP_GEMM", "0")) & 1) != 0
     GBM = BM * G
     # CTA width: 8 waves (two per SIMD, <= 256 registers each; GMM1 gives each
     # wave a 32-column slice over all rows, see _gemm1_body).
@@ -494,6 +497,7 @@ def _compile_stage1(
         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
         + ("_slg" if split_local else "_nsl")
         + ("_se" if SKIP_EMPTY else "")
+        + ("_xg1" if XSKIP_G1 else "")
         + ("_w16" if _gemm_w16() else "")
         + f"_w{WAVES}"
         + ("_gr_sg" if group_ready else "")
@@ -2317,6 +2321,9 @@ def _compile_stage1(
                     buffer_ops.create_buffer_resource_from_addr(local_addr("expert_count")),
                     sk_e, vec_width=1, dtype=T.i32)
                 sk_run = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(sk_c))) != fx.Int32(0)
+                if const_expr(XSKIP_G1):
+                    # A count is never negative: the body is skipped for every group.
+                    sk_run = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(sk_c))) < fx.Int32(0)
             if sk_run:
               _gemm1_body(
                 lds_raw,

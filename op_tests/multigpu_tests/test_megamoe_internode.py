@@ -1901,6 +1901,12 @@ class Runner:
 
         torch, dist, args, device = self.torch, self.dist, self.args, self.device
         tokens = shared.input_rows if shared.input_rows is not None else shape.tokens
+        # MEGAMOE_EXP_INPUT_ROWS (timing only): feed fewer rows than the operator's capacity
+        # (--tpr-list), as a decode step does with a capacity sized for the largest batch.
+        if os.environ.get("MEGAMOE_EXP_INPUT_ROWS"):
+            if args.check:
+                raise ValueError("MEGAMOE_EXP_INPUT_ROWS needs --no-check")
+            tokens = min(int(os.environ["MEGAMOE_EXP_INPUT_ROWS"]), shape.tokens)
         w = shared.prepared_weights
         if self.comm is None:
             from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode import (
