@@ -304,6 +304,11 @@ def select_stage1_tile(
         }
         source = "table"
     else:
+        if max_tile_group(gfx) == 1:
+            # The split path is tuned only with G >= 3 (gfx950 rows); with G held
+            # at 1 (gfx942) it faults on two nodes at any capacity (illegal
+            # address, 32 and 1024 tokens per rank), so the rule keeps it off.
+            split = 0
         out = {
             "split_local": split,
             "tile_group": min(

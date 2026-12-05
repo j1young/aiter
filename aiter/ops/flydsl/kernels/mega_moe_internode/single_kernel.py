@@ -28,6 +28,7 @@ from .buffer_addressing import region_local_address
 from .common import target_lds_limit_bytes
 from .stage2 import SK_POLL  # ready-word poll back-off (s_sleep units)
 from .stage2_pipeline import compile_stage2_pipeline
+from . import trace_state as _ts
 
 # The GMM1-skipping CTAs reach Stage2 early and plan the SDMA layout while
 # GMM1 runs; the compute CTAs then find it done (plan_ctx below).
@@ -73,6 +74,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
         + ("_p1q" if remote_first else "")
         + f"_ps{SK_POLL}_xi_epl_rp"
         + (f"_k2c{int(k2_ctas)}" if int(k2_ctas) != 96 else "")
+        + (f"_tr{_ts.ADDR:x}{_ts.config_tag()}" if _ts.ADDR else "")
     )
 
     @fx.struct
@@ -94,8 +96,10 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64, arg_tr_sdprog: fx.Int64):
     # fmt: on
         lds = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+        _ts.stamp(0)
         s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
                 topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
+        _ts.stamp(2)
         # Stage1 left (generation, EOS passed) in LDS words 0/1. Reloading the
         # global epoch/EOS words here queued behind other traffic.
         gpu.barrier()
@@ -129,6 +133,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
                 comm2.store_i32_global_system_relaxed(xa, fx.Int32(gen))
             comm.invalidate_l1()
         gpu.barrier()
+        _ts.stamp(3)
         pipeline.body(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
                       arg_stids, arg_sweights, arg_trb, arg_p2p_comb_inp, i32_max_m_blocks,
                       i32_inter, i32_hidden, arg_arrival_count, i64_generation, arg_a_tile_map,

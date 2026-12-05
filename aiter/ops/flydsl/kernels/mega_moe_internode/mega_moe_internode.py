@@ -544,10 +544,25 @@ class MegaMoEInternode:
         Returns ``(w1, w1_scale, w2, w2_scale)`` for the constructor or
         :meth:`bind_weights`; A4W4 and A8W4 take the same weights."""
         experts = w1.shape[0]
+        w1p = shuffle_weight(w1, layout=(16, 16))
+        from .common import target_has_scaled_mfma
+        from .gemm import W16_G1, W16_G2
+
+        if W16_G1 and not target_has_scaled_mfma():
+            # gfx942 GEMM1 16-byte B loads (gemm.W16): within each group of four K
+            # blocks, [blk, col, g, 4 B] -> [col, g, blk, 4 B].
+            E, N, KH = w1p.shape
+            w1p = (w1p.contiguous().view(E, N // 16, KH // 64, 4, 16, 4, 4)
+                   .permute(0, 1, 2, 4, 5, 3, 6).contiguous().view(E, N, KH))
+        w2p = shuffle_weight_a16w4(w2, 16, False)
+        if W16_G2 and not target_has_scaled_mfma():
+            E, N, KH = w2p.shape
+            w2p = (w2p.contiguous().view(E, N // 16, KH // 64, 4, 16, 4, 4)
+                   .permute(0, 1, 2, 4, 5, 3, 6).contiguous().view(E, N, KH))
         return (
-            shuffle_weight(w1, layout=(16, 16)),
+            w1p,
             e8m0_shuffle(w1_scale.reshape(-1, w1_scale.shape[-1])),
-            shuffle_weight_a16w4(w2, 16, False),
+            w2p,
             shuffle_scale_a16w4(
                 w2_scale.reshape(-1, w2_scale.shape[-1]), experts, False
             ),
@@ -979,6 +994,22 @@ class MegaMoEInternode:
             "record_quant": self._record_quant,
             "record_quant_padded": self._record_quant_padded,
         }
+        import os as _os
+
+        from . import trace_state as _ts
+
+        _ts.ADDR = 0
+        if _os.environ.get("MEGAMOE_TRACE", "0") == "1":
+            # Debug: per-CTA timestamps of the single kernel (trace_state). One buffer per
+            # process, never freed: a binary compiled for an earlier operator instance keeps
+            # its baked-in address valid.
+            if _ts.BUF is None:
+                _ts.BUF = torch.zeros((1024, _ts.SLOTS), dtype=torch.int64, device=self.device)
+            _ts.BUF.zero_()
+            self._trace = _ts.BUF[: int(self._stage1.grid)]
+            _ts.ADDR = int(_ts.BUF.data_ptr())
+            logger.warning("MegaMoEInternode trace buffer 0x%x on %s (current device %d)",
+                           _ts.ADDR, self.device, torch.cuda.current_device())
         self._launchers["single"] = compile_single_kernel(
             self._stage1, self._k1_compile, self._k2_compile,
             # Every CTA runs the combine in the single kernel: the

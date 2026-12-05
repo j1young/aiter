@@ -67,6 +67,22 @@ from .common import (
 )
 
 
+
+# MEGAMOE_W16=1 (gfx942 GEMM1): w1 comes from prepare_weights relaid so that a lane's
+# 4-byte words of four consecutive MX blocks are adjacent ([.., K/128, 16 col, 4 g, 4 blk, 4 B]
+# instead of [.., K/128, 4 blk, 16 col, 4 g, 4 B]); the K loop then reads them with one
+# 16-byte load instead of four 4-byte loads.
+import os as _os_w16
+W16 = _os_w16.environ.get("MEGAMOE_W16", "0") == "1"
+_ALONE_WPE = int(_os_w16.environ.get("MEGAMOE_ALONE_WPE", "0"))
+_ALONE_H1WT = _os_w16.environ.get("MEGAMOE_ALONE_H1WT", "0") == "1"
+# MEGAMOE_EXP_M16=1: timing experiment only (WRONG results): the gfx942 K loops do the
+# MFMAs of the first M16 chunk of each 32-row tile only, to bound what 16-row tiles save.
+EXP_M16 = _os_w16.environ.get("MEGAMOE_EXP_M16", "0") == "1"
+# Per-GEMM switches (default: both follow MEGAMOE_W16).
+W16_G1 = _os_w16.environ.get("MEGAMOE_W16_G1", "1" if W16 else "0") == "1"
+W16_G2 = _os_w16.environ.get("MEGAMOE_W16_G2", "1" if W16 else "0") == "1"
+
 def _scalar_store(tiles, idx, value, numeric_cls):
     atom = fx.make_copy_atom(fx.UniversalCopy(numeric_cls.width), numeric_cls)
     reg_lay = fx.make_layout(1, 1)
@@ -845,7 +861,7 @@ def _gemm1_body_m16(
                     fx.recast_iter(fx.Uint8, lds_raw_ptr),
                     lane_mod_16 * fx.Int32(KH_TILE) + lds_col,
                 )
-                for i in range_constexpr(kMChunks):
+                for i in range_constexpr(1 if EXP_M16 else kMChunks):
                     block_off = (slot * BM + i * 16) * KH_TILE
                     raw = llvm.LoadOp(
                         T.i64,
@@ -881,6 +897,26 @@ def _gemm1_body_m16(
             # bq[J][t]: 8 nibbles of block t. The (16, 16) preshuffle stores one
             # MX block per lane-group slot, 16 B per column.
             bq = [[None] * NBLK for _ in range(NJW)]
+            if const_expr(W16_G1):
+                # One 16-byte load per four blocks (see W16).
+                for J in range_constexpr(NJW):
+                    for qg in range_constexpr(NBLK // 4):
+                        v = (
+                            fx.Int32((K_C * (NBLK // 4) + qg) * 1024)
+                            + lane_mod_16 * fx.Int32(64)
+                            + lane_div_16 * fx.Int32(16)
+                        )
+                        r = fx.make_rmem_tensor(bq_reg_lay, fx.Int32)
+                        fx.copy(
+                            bq_copy_atom,
+                            fx.slice(bq_tiles, (None, v // fx.Int32(16))),
+                            r,
+                            soffset=b_load_s_base[J] // fx.Int32(4),
+                        )
+                        vals = r.load()
+                        for i4 in range_constexpr(4):
+                            bq[J][qg * 4 + i4] = vals[i4]
+                return bq
             for J in range_constexpr(NJW):
                 for t in range_constexpr(NBLK):
                     v = (
@@ -929,7 +965,7 @@ def _gemm1_body_m16(
                     t = half * 4 + q
                     for J in range_constexpr(NJW):
                         w8 = _fp4x8_to_fp8x8(bq[J][t])
-                        for i in range_constexpr(kMChunks):
+                        for i in range_constexpr(1 if EXP_M16 else kMChunks):
                             prod[(q, J, i)] = mfma(a[i][t], w8)
                 for q in range_constexpr(4):
                     sa = [
@@ -949,7 +985,7 @@ def _gemm1_body_m16(
                             fx.Int32(bsc[J % 2][q]), fx.Int32(half * 2) + n0_parity
                         )
                         sw4 = Vec.from_elements([sw] * 4, fx.Float32)
-                        for i in range_constexpr(kMChunks):
+                        for i in range_constexpr(1 if EXP_M16 else kMChunks):
                             accm[i][J] = fx.math.fma(
                                 Vec(prod[(q, J, i)]), sa[i] * sw4, Vec(accm[i][J])
                             )
@@ -1279,7 +1315,7 @@ def get_gemm1_alone(
     source row per tile row (out of range for a pad row). It writes
     ``m_blocks * 32 * tile_group`` rows of h1 and their scales.
     """
-    key = (int(hidden), int(inter), int(experts), a_dtype, int(tile_group), activation)
+    key = (int(hidden), int(inter), int(experts), a_dtype, int(tile_group), activation, W16_G1)
     if key in _GEMM1_ALONE:
         return _GEMM1_ALONE[key]
     BM, BN, BK = 32 * tile_group, 256, 256
@@ -1291,7 +1327,8 @@ def get_gemm1_alone(
     class SharedStorage:
         raw: fx.Array[fx.Uint8, lds_bytes, 16]
 
-    name = f"megamoe_gemm1_alone_{a_dtype}_k{hidden}_n{inter}_e{experts}_bm{BM}"
+    name = (f"megamoe_gemm1_alone_{a_dtype}_k{hidden}_n{inter}_e{experts}_bm{BM}" + ("_w16" if W16_G1 else "")
+            + (f"_wpe{_ALONE_WPE}" if _ALONE_WPE else "") + ("_h1wt" if _ALONE_H1WT else "") + ("_xm16" if EXP_M16 else ""))
 
     @flyc.kernel(name=name, known_block_size=[512, 1, 1])
     def gemm1_kernel(
@@ -1329,6 +1366,7 @@ def get_gemm1_alone(
             NE=experts,
             act=activation,
             a_dtype=a_dtype,
+            h1_wt=_ALONE_H1WT,
         )
 
     @flyc.jit
@@ -1346,7 +1384,10 @@ def get_gemm1_alone(
         stream: fx.Stream,
     ):
         gemm1_kernel(
-            aq, ascale, w1, w1_scale, tile_expert, tile_row, h1, h1_scale, ntok
+            aq, ascale, w1, w1_scale, tile_expert, tile_row, h1, h1_scale, ntok,
+            # MEGAMOE_ALONE_WPE=2: the fused single kernel's register cap (2 waves/EU).
+            **({"value_attrs": {"rocdl.waves_per_eu": _ALONE_WPE,
+                                "rocdl.flat_work_group_size": "512,512"}} if _ALONE_WPE else {}),
         ).launch(
             grid=(fx.Int64(m_blocks) * fx.Int64(n_blocks), 1, 1),
             block=(512, 1, 1),

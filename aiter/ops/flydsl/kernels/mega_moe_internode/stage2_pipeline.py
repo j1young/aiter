@@ -8,6 +8,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 
 from .stage2 import compile_mega_moe_stage2, compile_stage2_node_combine
+from . import trace_state as _ts
 
 
 def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
@@ -88,9 +89,11 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
                 arg_sd_plan=arg_sd_plan, arg_sd_cdone=arg_sd_cdone,
                 arena_win=arena_win, arena_ptr=arena_ptr, lds_ptr=lds_ptr,
                 grp_sync=grp_sync, gen_value=gen_value, plan_ctx=plan_ctx)
+        _ts.stamp(4)
         if bx < fx.Int32(k2_ctas):
             k2_call(dev_comm, arena_win, arena_ptr, arg_output_bf16, arg_scratch,
                     local_tokens, bx, fx.Int32(k2_ctas), part=2 if remote_first else 0)
+        _ts.stamp(5)
 
     return SimpleNamespace(body=body, k1=k1, k2=k2, grid=grid, threads=threads,
                            k2_ctas=k2_ctas, lds_bytes=int(k1.lds_bytes),

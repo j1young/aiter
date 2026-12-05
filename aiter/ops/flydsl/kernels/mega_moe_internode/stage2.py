@@ -560,8 +560,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise ValueError("sdma stage2 grid too small for its plan and comm CTAs")
     # SDMA chunks: each half (remote, then local) is cut into SD_CT-ticket chunks.
 
+    # MEGAMOE_SKIP_EMPTY_GROUPS=1: skip an m-block whose first row is padding (INVALID_SOURCE,
+    # i.e. a zero-row expert's static group); its result is never consumed. Plain path only.
+    import os as _os
+    SKIP_EMPTY = (not remote_first and not sdma
+                  and _os.environ.get("MEGAMOE_SKIP_EMPTY_GROUPS", "0") == "1")
     kernel_name = (
         f"megamoe_k1_t{GBM}x{BN}x{BK}_cu{cu_num}"
+        + ("_se2" if SKIP_EMPTY else "")
+        + ("_w16" if (G2_FP8_MFMA and _gemm_w16()) else "")
         + ("_a8w4" if a_dtype == "fp8" else "")
         + f"_dynp{ctas_per_nb}_w{WAVES}"
         + (f"_rf{LE}g{int(tile_group)}" if remote_first else "")
@@ -836,15 +843,21 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
                 m_row0 = m_block * fx.Int32(GBM)
                 a_row = a_map_buf[m_row0 // fx.Int32(BM)] * fx.Int32(BM)
-                wait_group(a_row)
-                issue_all_a_loads(a_row)
+                se_run = fx.Int32(1) == fx.Int32(1)
+                if const_expr(SKIP_EMPTY):
+                    se_src = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(stids_buf[a_row]).ir_value()))
+                    se_run = (se_src & fx.Int32(0x00FFFFFF)) < fx.Int32(npes * max_tok)
+                if se_run:
+                    wait_group(a_row)
+                    issue_all_a_loads(a_row)
                 if tx_i32 == fx.Int32(0):
                     fx.ptr_store(
                         nxt,
                         lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
                     )
                 rocdl.sched_barrier(0)
-                run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row)
+                if se_run:
+                    run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row)
                 fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                 m_block = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
                     lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
@@ -3084,3 +3097,9 @@ def compile_stage2_fused(k1_kw: dict, k2_kw: dict, k2_ctas: int):
 
     launch.kernel_name = kernel_name
     return launch
+
+
+def _gemm_w16():
+    from .gemm import W16_G2
+
+    return W16_G2

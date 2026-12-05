@@ -82,6 +82,7 @@ FIXTURES = (
     "hot-rank0",
     "rank-mixed-skew",
     "rr-adjacent",
+    "rr-local",
     "rr-spread",
     "zipf-1.0",
     "zipf-1.2",
@@ -372,6 +373,7 @@ def fixture_route(fixture, topk):
         "hot-rank0",
         "rank-mixed-skew",
         "rr-adjacent",
+        "rr-local",
         "rr-spread",
         "zipf-1.0",
         "zipf-1.2",
@@ -629,6 +631,7 @@ ROUTE_PATTERNS = (
     "hot-rank0",
     "rank-mixed-skew",
     "rr-adjacent",
+    "rr-local",
     "rr-spread",
     "zipf-1.0",
     "zipf-1.2",
@@ -662,7 +665,7 @@ def _balanced_perm(d, key, experts, ep_size):
     return phys
 
 
-def _round_robin_routes(shape, rank, device, *, spread, seed):
+def _round_robin_routes(shape, rank, device, *, spread, seed, local=False):
     """Round-robin routes, no model needed: global token ``i = rank * T + t``
     takes experts ``(i + j * stride) % E`` for ``j < topk``.
 
@@ -674,12 +677,17 @@ def _round_robin_routes(shape, rank, device, *, spread, seed):
     """
     import torch
 
-    stride = shape.experts // shape.topk if spread else 1
+    # local (rr-local): rr-spread inside the token's own node. Every route stays
+    # on the node (no inter-node payload); each rank still receives T * topk
+    # routes, as with rr-spread, so the expert work per rank is the same.
+    pool = shape.experts // (shape.ep_size // shape.gpus_per_node) if local else shape.experts
+    base = (rank // shape.gpus_per_node) * pool if local else 0
+    stride = pool // shape.topk if (spread or local) else 1
     if stride < 1:
         raise ValueError("round-robin routes need experts >= topk")
     token = rank * shape.tokens + torch.arange(shape.tokens, dtype=torch.int64)
     slot = torch.arange(shape.topk, dtype=torch.int64) * stride
-    ids = ((token[:, None] + slot[None, :]) % shape.experts).to(torch.int32)
+    ids = (base + (token[:, None] + slot[None, :]) % pool).to(torch.int32)
     generator = torch.Generator().manual_seed(seed + rank)
     weights = torch.rand(shape.tokens, shape.topk, generator=generator) + 0.05
     weights = weights / weights.sum(-1, keepdim=True)
@@ -784,9 +792,10 @@ def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights)
         )
     elif route_pattern == "file":
         topk_ids, route_weights, route_meta = _file_routes(shape, rank, device)
-    elif route_pattern in ("rr-adjacent", "rr-spread"):
+    elif route_pattern in ("rr-adjacent", "rr-spread", "rr-local"):
         topk_ids, route_weights = _round_robin_routes(
-            shape, rank, device, spread=route_pattern == "rr-spread", seed=seed
+            shape, rank, device, spread=route_pattern == "rr-spread", seed=seed,
+            local=route_pattern == "rr-local",
         )
     elif route_pattern == "permuted-arbitrary-topk":
         if shape.topk != 16:
@@ -1418,6 +1427,19 @@ class MoriSmallOp:
         e, h, k = shape.local_experts, shape.hidden, shape.inter
         if not hasattr(self, "_reference_dense_weights"):
             w1, s1, w2, s2 = (w.view(torch.uint8) for w in self.weights)
+            # Undo the gfx942 16-byte-load relayout (gemm.W16_G1/G2, prepare_weights).
+            from aiter.ops.flydsl.kernels.mega_moe_internode.common import target_has_scaled_mfma
+            from aiter.ops.flydsl.kernels.mega_moe_internode.gemm import W16_G1, W16_G2
+
+            def _undo_w16(w, n_rows, kh):
+                return (w.reshape(e, n_rows // 16, kh // 64, 16, 4, 4, 4)
+                        .permute(0, 1, 2, 5, 3, 4, 6).contiguous().reshape(e, n_rows, kh))
+
+            if not target_has_scaled_mfma():
+                if W16_G1:
+                    w1 = _undo_w16(w1, 2 * k, h // 2)
+                if W16_G2:
+                    w2 = _undo_w16(w2, h, k // 2)
             q1 = (
                 w1.reshape(e, 2 * k // 16, h // 64, 2, 16, 16)
                 .permute(0, 1, 4, 2, 3, 5)
@@ -2040,6 +2062,13 @@ class Runner:
                 self.log("[FUSED_CHECK] initial checks passed; timing begin")
                 self.time_path(res, graph, f"fused_t{shape.tokens}_{fixture}")
                 self.log("[FUSED_CHECK] timing done")
+                if os.environ.get("MEGAMOE_TRACE", "0") == "1" and hasattr(op, "_trace"):
+                    # Per-CTA timestamps of the last replay (trace_state).
+                    self.torch.cuda.synchronize()
+                    tdir = os.environ.get("MEGAMOE_TRACE_DIR", "trace_data/megamoe_trace")
+                    os.makedirs(tdir, exist_ok=True)
+                    self.torch.save(op._trace.cpu(),
+                                    f"{tdir}/t{shape.tokens}_{fixture}_r{self.rank}.pt")
                 if do_check:
                     replay_vs("after_timing", eager, 1e-2)
                     self.check_variable_rows(op, shared, res)
@@ -2563,6 +2592,10 @@ def launch(argv=None):
     for key, value in LAUNCH_ENV_DEFAULT.items():
         env.setdefault(key, value)
     env.update(LAUNCH_ENV_FORCED)
+    # Debug overrides of forced values (cache off, serialized kernels).
+    for key in ("FLYDSL_RUNTIME_ENABLE_CACHE", "AMD_SERIALIZE_KERNEL"):
+        if os.environ.get("MEGAMOE_DEBUG_" + key) is not None:
+            env[key] = os.environ["MEGAMOE_DEBUG_" + key]
     for key in ("GLOO_SOCKET_IFNAME", "MORI_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
         env[key] = args.socket_ifname
     env["PYTHONPATH"] = os.pathsep.join(

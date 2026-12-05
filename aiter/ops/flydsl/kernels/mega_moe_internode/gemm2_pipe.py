@@ -19,6 +19,8 @@ from ..mxfp4_gemm_common import (
     kBS_stride_k0_dw,
     lds_swizzle_mask_f8,
 )
+from aiter.ops.flydsl.kernels import buffer_ops
+
 from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .gemm import mma_one_j, scale_mma_atoms, scale_view
 
@@ -507,7 +509,7 @@ def gemm2_compute_pipe_fp8_mfma(
         a = [[None] * NBLK for _ in range(kMChunks)]
         for t in range_constexpr(NBLK):
             col = (lane_div_16 * fx.Int32(8) + fx.Int32(t * 32)) ^ a_mask
-            for i in range_constexpr(kMChunks):
+            for i in range_constexpr(1 if _exp_m16() else kMChunks):
                 row_off = fx.Int32(slot * slot_bytes) + (
                     lane_mod_16 + fx.Int32(i * 16)
                 ) * fx.Int32(BK)
@@ -564,21 +566,42 @@ def gemm2_compute_pipe_fp8_mfma(
         fx.copy(sc_copy_atom, view[k_lane, n_lane, kt, None], frag)
         return fx.Int32(Vec(frag.load())[0])
 
+    from .gemm import W16_G2 as _W16
+    if const_expr(_W16):
+        bq_rsrc = buffer_ops.create_buffer_resource_from_addr(arg_bq)
+
     def issue_b(kt):
         # bq[J][t]: 8 nibbles of block t (one MX block per lane-group slot, 16 B
         # per column). Scale words are indexed (block % 4, row or column % 16)
         # and hold bytes [block // 4 * 2 + (row or column) // 16 % 2].
-        bq = [
-            [
-                bq_words[
-                    (bq_base16[J] + fx.Int32((kt * NBLK + t) * 16) + lane_mod_16)
-                    * fx.Int32(4)
-                    + lane_div_16
+        if const_expr(_W16):
+            # gemm.W16 layout: a lane's words of four consecutive blocks are adjacent.
+            bq = [[None] * NBLK for _ in range(numAccN)]
+            for J in range_constexpr(numAccN):
+                for qg in range_constexpr(NBLK // 4):
+                    w4 = buffer_ops.buffer_load(
+                        bq_rsrc,
+                        bq_base16[J] * fx.Int32(4)
+                        + fx.Int32((kt * (NBLK // 4) + qg) * 256)
+                        + lane_mod_16 * fx.Int32(16)
+                        + lane_div_16 * fx.Int32(4),
+                        vec_width=4,
+                        dtype=T.i32,
+                    )
+                    for i4 in range_constexpr(4):
+                        bq[J][qg * 4 + i4] = fx.Int32(Vec(w4)[i4])
+        else:
+            bq = [
+                [
+                    bq_words[
+                        (bq_base16[J] + fx.Int32((kt * NBLK + t) * 16) + lane_mod_16)
+                        * fx.Int32(4)
+                        + lane_div_16
+                    ]
+                    for t in range_constexpr(NBLK)
                 ]
-                for t in range_constexpr(NBLK)
+                for J in range_constexpr(numAccN)
             ]
-            for J in range_constexpr(numAccN)
-        ]
         bsc = [
             [
                 scale_word(bscale_views[mw], q, lane_mod_16, kt)
@@ -629,7 +652,7 @@ def gemm2_compute_pipe_fp8_mfma(
             for q in range_constexpr(4):
                 for J in range_constexpr(numAccN):
                     w8 = _fp4x8_to_fp8x8(bq[J][half * 4 + q])
-                    for i in range_constexpr(kMChunks):
+                    for i in range_constexpr(1 if _exp_m16() else kMChunks):
                         prod[(q, J, i)] = mfma(a[i][half * 4 + q], w8)
             for q in range_constexpr(4):
                 sa = [
@@ -647,7 +670,7 @@ def gemm2_compute_pipe_fp8_mfma(
                 for J in range_constexpr(numAccN):
                     sw = _e8m0_byte_to_f32(bsc[J // 2][q], fx.Int32(half * 2 + J % 2))
                     sw4 = Vec.from_elements([sw] * 4, fx.Float32)
-                    for i in range_constexpr(kMChunks):
+                    for i in range_constexpr(1 if _exp_m16() else kMChunks):
                         acc[i][J] = fx.math.fma(
                             Vec(prod[(q, J, i)]), sa[i] * sw4, Vec(acc[i][J])
                         )
@@ -716,7 +739,7 @@ def get_gemm2_alone(
         raw: fx.Array[fx.Uint8, a_stages * BM * 256, 16]
 
     @flyc.kernel(
-        name=f"megamoe_gemm2_alone_k{inter}_n{hidden}_e{experts}_bn{BN}_w{NW}",
+        name=f"megamoe_gemm2_alone_k{inter}_n{hidden}_e{experts}_bn{BN}_w{NW}" + ("_w16" if _w16() else "") + ("_xm16" if _exp_m16() else ""),
         known_block_size=[64 * NW, 1, 1],
     )
     def gemm2_kernel(
@@ -793,3 +816,15 @@ def get_gemm2_alone(
 
     _GEMM2_ALONE[key] = launch
     return launch
+
+
+def _w16():
+    from .gemm import W16_G2
+
+    return W16_G2
+
+
+def _exp_m16():
+    from .gemm import EXP_M16
+
+    return EXP_M16

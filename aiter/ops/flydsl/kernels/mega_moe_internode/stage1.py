@@ -44,6 +44,24 @@ from aiter.ops.flydsl.kernels.communication_ops_utils import (
 
 from ..mxfp4_gemm_common import k_tiles_total_for
 from . import communication as comm
+
+
+def _trace_stage1():
+    import os as _o
+
+    return _o.environ.get("MEGAMOE_TRACE_STAGE1", "0") == "1"
+
+
+def _trace_stamp(slot):
+    from . import trace_state
+
+    trace_state.stamp(slot)
+
+
+def _gemm_w16():
+    from .gemm import W16_G1
+
+    return W16_G1
 from .buffer_addressing import (
     region_local_address,
     region_lsa_address,
@@ -156,6 +174,9 @@ def _compile_stage1(
     fan2_shards = 16 if split_local else 0
     extra_consumers = split_local
     static_g0 = not split_local
+    # MEGAMOE_SKIP_EMPTY_GROUPS=1: a zero-row expert's static group 0 is all padding
+    # (INVALID_SOURCE rows whose result is never consumed); skip its GEMM1 body and keep
+    # only the group completion count. G == 1 only (one physical tile per group).
     # Unsplit groups publish row counts only after their batch stores retire.
     # Reservation completion fixes the final row counts before consumers pad tails.
     # Metadata/payload writes use system write-through, so publication needs no
@@ -188,6 +209,8 @@ def _compile_stage1(
     BM = int(layout.block_m)
     # Claim G adjacent BM32 tiles per expert; Stage2 retains the BM32 ABI.
     G = int(layout.tile_group)
+    import os as _os
+    SKIP_EMPTY = static_g0 and G == 1 and _os.environ.get("MEGAMOE_SKIP_EMPTY_GROUPS", "0") == "1"
     GBM = BM * G
     # CTA width: 8 waves (two per SIMD, <= 256 registers each; GMM1 gives each
     # wave a 32-column slice over all rows, see _gemm1_body).
@@ -470,6 +493,8 @@ def _compile_stage1(
         + (f"_tg{G}" if G != 1 else "")
         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
         + ("_slg" if split_local else "_nsl")
+        + ("_se" if SKIP_EMPTY else "")
+        + ("_w16" if _gemm_w16() else "")
         + f"_w{WAVES}"
         + ("_gr_sg" if group_ready else "")
         + ("_f2d" if F2_DYN else "")
@@ -2282,7 +2307,18 @@ def _compile_stage1(
                 )
 
         def _run_gemm1_job(job):
-            _gemm1_body(
+            sk_run = fx.Int32(1) == fx.Int32(1)
+            if const_expr(SKIP_EMPTY):
+                sk_t = job // fx.Int32(GNB)
+                sk_e = buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(local_addr("tile_expert")),
+                    sk_t, vec_width=1, dtype=T.i32)
+                sk_c = buffer_ops.buffer_load(
+                    buffer_ops.create_buffer_resource_from_addr(local_addr("expert_count")),
+                    sk_e, vec_width=1, dtype=T.i32)
+                sk_run = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(sk_c))) != fx.Int32(0)
+            if sk_run:
+              _gemm1_body(
                 lds_raw,
                 local_addr("grouped_input_q"),
                 local_addr("grouped_input_scale"),
@@ -2349,6 +2385,8 @@ def _compile_stage1(
         for _xt in _XC:
             is_compute = is_compute | (ticket == fx.Int32(_xt))
         if is_compute:
+            if const_expr(_trace_stage1()):
+                _trace_stamp(1)
             if const_expr(not split_local):
                 _rq_pad_tails()
             # Claim job j and queue entry q=j//GNB. Wait for its generation marker, or
